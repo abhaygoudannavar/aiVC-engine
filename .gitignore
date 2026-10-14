@@ -364,3 +364,11 @@ codewarrior/Release/
 codewarrior/Debug/
 
 src/extras/GitSHA1.cpp
+
+# AI Backend & Python artifacts
+ai_backend/venv/
+ai_backend/.env
+ai_backend/.env.local
+ai_backend/__pycache__/
+*.wav
+*.mp3

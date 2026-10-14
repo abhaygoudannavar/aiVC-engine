@@ -1,6 +1,8 @@
 #include "common.h"
 #include "platform.h"
 
+#include "../extras/AINpcDialogue.h"
+
 #include "Game.h"
 #include "main.h"
 #include "RwHelper.h"
@@ -332,6 +334,7 @@ bool CGame::InitialiseOnceAfterRW(void)
 	LoadingScreen("Loading the Game", "Initialising audio", GetRandomSplashScreen());
 #endif
 	DMAudio.Initialise();
+	AINpcDialogue::Init();
 
 #ifndef GTA_PS2
 #ifdef EXTERNAL_3D_SOUND
@@ -359,6 +362,7 @@ bool CGame::InitialiseOnceAfterRW(void)
 void
 CGame::FinalShutdown(void)
 {	
+	AINpcDialogue::Shutdown();
 	CTxdStore::Shutdown();
 	CPedStats::Shutdown();
 	CdStreamShutdown();
@@ -844,6 +848,7 @@ void CGame::InitialiseWhenRestarting(void)
 
 void CGame::Process(void) 
 {
+	AINpcDialogue::Update();
 	CPad::UpdatePads();
 #ifdef USE_CUSTOM_ALLOCATOR
 	ProcessTidyUpMemory();
