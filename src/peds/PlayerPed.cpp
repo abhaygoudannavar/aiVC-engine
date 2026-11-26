@@ -1704,18 +1704,16 @@ CPlayerPed::ProcessControl(void)
 	CPed::ProcessControl();
 	SetNearbyPedsToInteractWithPlayer();
 
-	// AI NPC Dialogue - Hold T to talk, release to send
+	// Hold T near an NPC to talk to them, release to send.
 	{
 		static CPed *pFrozenNpc = nil;
 		static bool wasTPressed = false;
 		CPad *pad0 = CPad::GetPad(0);
 		bool isTPressed = pad0->GetChar('T');
 
-		// Only allow starting a new conversation if we're not already busy
 		bool isBusy = AINpcDialogue::IsRecording() || AINpcDialogue::IsPlaying();
 
 		if (isTPressed && !wasTPressed && !isBusy) {
-			// T just pressed AND we're idle: find nearest NPC and start recording
 			CPed *nearest = nil;
 			float nearestDist = 8.0f;
 			for (int i = 0; i < m_numNearPeds; i++) {
@@ -1737,39 +1735,33 @@ CPlayerPed::ProcessControl(void)
 				                            (uintptr_t)nearest);
 				AINpcDialogue::StartRecording();
 			}
-		} 
+		}
 		else if (!isTPressed && wasTPressed && AINpcDialogue::IsRecording()) {
-			// T just released while recording: stop recording and send to backend
 			AINpcDialogue::StopAndSend();
 		}
 
 		wasTPressed = isTPressed;
 
-		// Keep NPC frozen while recording, processing, or playing audio
+		// Keep the NPC still and facing the player for the whole conversation.
 		if (pFrozenNpc) {
 			float distToPlayer = (GetPosition() - pFrozenNpc->GetPosition()).Magnitude();
 			if (pFrozenNpc->DyingOrDead() || distToPlayer > 15.0f) {
 				pFrozenNpc->ClearObjective();
 				pFrozenNpc->SetWanderPath(CGeneral::GetRandomNumber() & 7);
 				pFrozenNpc = nil;
-			} 
+			}
 			else if (isBusy || isTPressed) {
-				// Hard-freeze the NPC
 				pFrozenNpc->SetPedState(PED_IDLE);
 				pFrozenNpc->SetMoveState(PEDMOVE_STILL);
 				pFrozenNpc->m_vecMoveSpeed = CVector(0.0f, 0.0f, 0.0f);
 				pFrozenNpc->m_objective = OBJECTIVE_WAIT_ON_FOOT;
 				pFrozenNpc->m_objectiveTimer = CTimer::GetTimeInMilliseconds() + 10000;
-				
-				// Keep facing the player
+
 				CVector dir = GetPosition() - pFrozenNpc->GetPosition();
 				pFrozenNpc->m_fRotationCur = CGeneral::GetRadianAngleBetweenPoints(dir.x, dir.y, 0.0f, 0.0f);
 				pFrozenNpc->m_fRotationDest = pFrozenNpc->m_fRotationCur;
-			} 
+			}
 			else {
-				// Conversation is over — properly unfreeze and resume wandering
-				printf("[AINpc] Unfreezing NPC, resuming wander.\n");
-				fflush(stdout);
 				pFrozenNpc->ClearObjective();
 				if (!pFrozenNpc->SetWanderPath(CGeneral::GetRandomNumber() & 7)) {
 					pFrozenNpc->SetPedState(PED_WANDER_RANGE);

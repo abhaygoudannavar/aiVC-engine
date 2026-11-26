@@ -1,54 +1,49 @@
-# =============================================================================
-# aiVC Engine — AI NPC Dialogue Backend
-# =============================================================================
-# This FastAPI server receives either raw audio (.wav) or typed text from the
-# GTA Vice City game engine, processes it through a 3-stage AI pipeline, and
-# returns synthesized speech audio for the NPC to "speak" in-game.
-#
-# Pipeline:
-#   1. STT:  faster-whisper (local, CUDA fp16) — transcribes player's mic audio
-#   2. LLM:  Groq API (llama3-8b-8192)         — generates NPC dialogue response
-#   3. TTS:  edge-tts (Microsoft Neural voices) — converts text to speech audio
-#
-# Cost: $0. All components are free.
-# VRAM: ~1GB (only faster-whisper base.en runs on GPU)
-# =============================================================================
+"""aiVC NPC dialogue backend.
 
-import os
+Receives the player's recorded speech (or typed text) from the game, and
+returns the NPC's spoken reply as WAV audio.
+
+    speech -> faster-whisper (STT) -> Groq LLM (reply) -> edge-tts (voice)
+
+Run with:
+    uvicorn main:app --host 0.0.0.0 --port 8000
+"""
+
+import array
 import io
-import wave
-import asyncio
-import tempfile
 import logging
+import math
+import os
 import random
-
-from fastapi import FastAPI, File, UploadFile, Form
-from fastapi.responses import Response
+import re
+import tempfile
+import wave
 from contextlib import asynccontextmanager
 
-# ---- Lazy imports (loaded after startup to show clear errors) ----
+from fastapi import FastAPI, File, Form, UploadFile
+from fastapi.responses import Response
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("aivc")
+
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
+
+WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL_SIZE", "base.en")
+WHISPER_DEVICE = os.environ.get("WHISPER_DEVICE", "cpu")
+WHISPER_COMPUTE = os.environ.get("WHISPER_COMPUTE", "int8")
+WHISPER_PROMPT = (
+    "Vice City, Malibu Club, Ocean Beach, Starfish Island, Little Havana, "
+    "Little Haiti, Washington Beach, Vice Point, North Point Mall, "
+    "Pole Position Club, VCPD, Tommy Vercetti."
+)
+
+DEFAULT_VOICE = "en-US-GuyNeural"
+SILENCE_PEAK_THRESHOLD = 200
+FALLBACK_REPLY = "Hey man, I can't talk right now. Leave me alone."
+
 whisper_model = None
 
-# =============================================================================
-# CONFIG
-# =============================================================================
-
-# Groq API key — set this as an environment variable before running:
-#   export GROQ_API_KEY="gsk_xxxxxxxxxxxxxxxxxxxxxxxx"
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-GROQ_MODEL   = "qwen/qwen3.8-27b"   # Free tier, 8192 context window
-
-# Whisper config
-WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL_SIZE", "base.en")
-WHISPER_DEVICE     = os.environ.get("WHISPER_DEVICE", "cpu")         # "cpu" is recommended; "cuda" requires libcublas
-WHISPER_COMPUTE    = os.environ.get("WHISPER_COMPUTE", "int8")
-
-# TTS config
-TTS_VOICE = "en-US-GuyNeural"     # Fallback voice; each NPC personality has its own
-
-# =============================================================================
-# NPC PERSONALITY SYSTEM — Each NPC gets a unique randomly-assigned persona
-# =============================================================================
 
 NPC_BASE_PROMPT = """You are {name}, a person out on the street in Vice City, 1986.
 {backstory}
@@ -71,11 +66,9 @@ RULES (follow these strictly):
 - NEVER use asterisks, stage directions, emojis, or describe actions. Just talk naturally.
 - Do NOT think out loud, reason step by step, or add disclaimers. Just respond in character."""
 
-# Each personality has a gender, a rough age group and its own edge-tts voice
-# (all free Microsoft neural voices). "pitch"/"rate" tweak the voice further
-# so two NPCs sharing a base voice still sound different.
+# Civilian personalities. Each has its own edge-tts voice; rate and pitch keep
+# voices distinct when the same base voice is reused.
 NPC_PERSONALITIES = [
-    # ------------------------------ MEN ------------------------------
     {
         "name": "Rico", "gender": "male", "age": "young",
         "voice": "en-US-AndrewNeural", "rate": "+15%", "pitch": "+0Hz",
@@ -121,7 +114,6 @@ NPC_PERSONALITIES = [
         "voice": "en-GB-ThomasNeural", "rate": "+10%", "pitch": "+0Hz",
         "backstory": "You're a 45-year-old British tourist from Manchester on a two-week holiday. You're sunburnt, overdressed in a Hawaiian shirt, and slightly terrified of Vice City after seeing a shootout on your first night. You compare everything to back home, complain about the heat, and keep asking for directions to your hotel on Ocean Drive.",
     },
-    # ----------------------------- WOMEN -----------------------------
     {
         "name": "Brenda", "gender": "female", "age": "young",
         "voice": "en-US-MichelleNeural", "rate": "+20%", "pitch": "+0Hz",
@@ -164,20 +156,10 @@ NPC_PERSONALITIES = [
     },
 ]
 
-# =============================================================================
-# NPC ROLES — what the ped actually IS in the game (cop, gang member, medic...)
-# =============================================================================
-# The game sends its ped type (from peds.ide: COP, GANG1, EMERGENCY, ...) and
-# the model name. Civilian model names encode an occupation in letters 4-5,
-# e.g. WMYLG = White Male Young LifeGuard, BMODK = Black Male Old DocK worker.
-#
-#  * "Job" roles get a character built around that job (name + role backstory
-#    + a random personality trait), because a lifeguard shouldn't claim to be
-#    a real estate agent.
-#  * Everyday civilians (street/beach/rich/shopper/jogger...) keep the
-#    hand-written personalities above, plus a line about what they're doing.
-
-# Role backstories for job-specific characters
+# Ped roles. The game sends the ped type from peds.ide (COP, GANG1, EMERGENCY...)
+# and the model name. Civilian model names carry an occupation code in letters
+# 4-5, e.g. WMYLG = white male young lifeguard. Peds with a job get a character
+# built around it; everyday civilians use the personalities above.
 JOB_ROLES = {
     "cop":     "You're an on-duty VCPD patrol officer in uniform. You know the beat, the gangs and the local troublemakers. You can be helpful, suspicious, or bored depending on the person, and you take it seriously if someone confesses to a crime or threatens you.",
     "swat":    "You're a VCPD SWAT officer in full tactical gear, on standby after a call. You're terse, tense and all business.",
@@ -206,7 +188,6 @@ JOB_ROLES = {
     "tourist":       "You're a tourist on vacation in Vice City. You're overwhelmed by the heat, a little lost, and you keep asking about sights and good places to eat.",
 }
 
-# Everyday civilians: hand-written personality + what they're doing right now
 ACTIVITIES = {
     "ST": "Right now you're just walking around the neighborhood running errands.",
     "BE": "Right now you're hanging out on the beach in beachwear.",
@@ -217,7 +198,6 @@ ACTIVITIES = {
     "SK": "Right now you're out rollerskating along the boardwalk.",
 }
 
-# Model-name occupation codes (letters 4-5) that mean a real job
 JOB_CODES = {
     "LG": "lifeguard", "CW": "construction", "DK": "dock", "MD": "maid",
     "BU": "business", "BB": "bodybuilder", "PI": "pimp", "PR": "prostitute",
@@ -295,14 +275,12 @@ def make_role_character(role: str, gender: str) -> dict:
     }
 
 
-# Remember which personality each in-game ped got, so the same NPC keeps the
-# same name and voice if you talk to them again.
+# Character assigned to each ped, so the same NPC keeps its name and voice.
 _npc_assignments: dict[str, dict] = {}
 
 
 def guess_gender(npc_gender: str, npc_model: str) -> str:
-    """Game sends 'male'/'female'. Ped model names also encode it as the 2nd
-    letter (e.g. WFYBE = White Female Young BEach), used as a cross-check."""
+    """Civilian model names encode gender as the second letter (WFYBE)."""
     model = (npc_model or "").upper()
     if len(model) >= 3 and model[0] in "WBHOJ" and model[1] in "MF":
         return "female" if model[1] == "F" else "male"
@@ -321,8 +299,7 @@ def guess_age(npc_model: str) -> str | None:
 def pick_personality(npc_id: str, npc_gender: str, npc_model: str,
                      npc_type: str = "unknown") -> dict:
     """Pick (and remember) a character matching the ped's role/gender/age."""
-    # The game recycles ped memory slots, so the pointer alone can point at a
-    # different person later. Key on pointer + model to avoid stale personas.
+    # Ped slots are reused by the game, so key on pointer and model together.
     key = f"{npc_id}:{(npc_model or '').upper()}" if npc_id and npc_id != "0" else ""
     if key and key in _npc_assignments:
         return _npc_assignments[key]
@@ -337,13 +314,12 @@ def pick_personality(npc_id: str, npc_gender: str, npc_model: str,
         pool = [p for p in NPC_PERSONALITIES if p["gender"] == gender]
         if age:
             pool = [p for p in pool if p["age"] == age] or pool
-        # Prefer personalities not already used by other nearby peds
         used = {p["name"] for p in _npc_assignments.values()}
         base = random.choice([p for p in pool if p["name"] not in used] or pool)
         npc = dict(base, role="civilian", activity=activity)
 
     if key:
-        if len(_npc_assignments) > 200:   # peds get recycled; keep it small
+        if len(_npc_assignments) > 200:
             _npc_assignments.clear()
         _npc_assignments[key] = npc
     return npc
@@ -353,357 +329,163 @@ def build_npc_prompt(npc: dict) -> str:
     return NPC_BASE_PROMPT.format(name=npc["name"], backstory=npc["backstory"],
                                   role=npc.get("activity", ""))
 
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger("aivc")
-
-
-# =============================================================================
-# STARTUP / SHUTDOWN — Load the Whisper model once at server boot
-# =============================================================================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Load heavy models at startup, release at shutdown."""
     global whisper_model
+    from faster_whisper import WhisperModel
 
-    log.info("=" * 60)
-    log.info("aiVC Backend starting up...")
-    log.info("=" * 60)
-
-    # --- Load faster-whisper ---
+    log.info(f"Loading faster-whisper '{WHISPER_MODEL_SIZE}' on {WHISPER_DEVICE} ({WHISPER_COMPUTE})")
     try:
         import numpy as np
-        from faster_whisper import WhisperModel
-        log.info(f"Loading faster-whisper model '{WHISPER_MODEL_SIZE}' on {WHISPER_DEVICE} ({WHISPER_COMPUTE})...")
-        m = WhisperModel(
-            WHISPER_MODEL_SIZE,
-            device=WHISPER_DEVICE,
-            compute_type=WHISPER_COMPUTE,
-        )
-        # Warm-up check: verify matrix operations work (catches missing libcublas immediately)
-        dummy_audio = np.zeros(16000, dtype=np.float32)
-        list(m.transcribe(dummy_audio, beam_size=1)[0])
-        whisper_model = m
-        log.info(f"faster-whisper loaded and verified on {WHISPER_DEVICE}!")
+        model = WhisperModel(WHISPER_MODEL_SIZE, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE)
+        list(model.transcribe(np.zeros(16000, dtype=np.float32), beam_size=1)[0])
+        whisper_model = model
     except Exception as e:
-        log.warning(f"Could not initialize faster-whisper on {WHISPER_DEVICE}: {e}")
-        log.info("Falling back to CPU (int8)...")
-        from faster_whisper import WhisperModel
+        log.warning(f"faster-whisper failed on {WHISPER_DEVICE} ({e}), falling back to CPU")
         whisper_model = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
-        log.info("faster-whisper loaded on CPU successfully!")
 
-    # --- Validate Groq API key ---
-    if not GROQ_API_KEY:
-        log.warning("!" * 60)
-        log.warning("GROQ_API_KEY is not set! LLM responses will fail.")
-        log.warning("Run: export GROQ_API_KEY='gsk_your_key_here'")
-        log.warning("!" * 60)
+    if GROQ_API_KEY:
+        log.info(f"Groq model: {GROQ_MODEL}")
     else:
-        log.info(f"Groq API key loaded (model: {GROQ_MODEL})")
+        log.warning("GROQ_API_KEY is not set, NPC replies will fail")
 
-    log.info(f"TTS voice: {TTS_VOICE}")
-    log.info("=" * 60)
-    log.info("aiVC Backend ready! Listening on http://localhost:8000")
-    log.info("=" * 60)
-
-    yield  # ---- Server runs here ----
-
-    log.info("aiVC Backend shutting down...")
+    log.info("Backend ready")
+    yield
 
 
-# =============================================================================
-# FASTAPI APP
-# =============================================================================
+app = FastAPI(title="aiVC NPC Dialogue Backend", version="1.0.0", lifespan=lifespan)
 
-app = FastAPI(
-    title="aiVC Engine — AI NPC Dialogue Backend",
-    description="Receives audio/text from GTA Vice City, returns NPC speech",
-    version="1.0.0",
-    lifespan=lifespan,
-)
-
-
-# =============================================================================
-# HEALTH CHECK
-# =============================================================================
 
 @app.get("/health")
 async def health():
-    """Simple health check for the C++ engine to verify the server is running."""
     return {
         "status": "ok",
         "whisper": whisper_model is not None,
         "groq_key": bool(GROQ_API_KEY),
-        "tts_voice": TTS_VOICE,
     }
 
 
-# =============================================================================
-# MAIN ENDPOINT: /chat
-# =============================================================================
-
-def _header_safe(value: str) -> str:
-    """HTTP header values can't contain newlines/control chars (uvicorn
-    raises 'Invalid HTTP header value' and the game gets no reply)."""
+def header_safe(value: str) -> str:
+    """Header values must be single-line ASCII."""
     ascii_only = value.encode("ascii", "ignore").decode("ascii")
     return " ".join(ascii_only.split())[:100]
 
 
+def is_silent(wav_bytes: bytes) -> bool:
+    """True if the recording has no audible signal (e.g. a muted microphone)."""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            samples = array.array("h", wf.readframes(wf.getnframes()))
+    except (wave.Error, EOFError):
+        return False
+    if not samples:
+        return True
+    peak = max(abs(x) for x in samples)
+    rms = math.sqrt(sum(x * x for x in samples) / len(samples))
+    log.info(f"Mic level: rms={rms:.1f} peak={peak}")
+    return peak < SILENCE_PEAK_THRESHOLD
+
+
+def transcribe(wav_bytes: bytes) -> str:
+    # vad_filter is off: in-game clips are short and Silero VAD dropped real speech.
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp.write(wav_bytes)
+        path = tmp.name
+    try:
+        segments, _ = whisper_model.transcribe(
+            path,
+            beam_size=1,
+            language="en",
+            vad_filter=False,
+            initial_prompt=WHISPER_PROMPT,
+        )
+        return " ".join(seg.text.strip() for seg in segments)
+    finally:
+        os.unlink(path)
+
+
 @app.post("/chat")
 async def chat(
-    audio: UploadFile = File(None),       # Optional: .wav audio from microphone
-    text: str = Form(None),               # Optional: typed text from text box
-    npc_model: str = Form("unknown"),     # Ped model name, e.g. WFYBE
-    npc_gender: str = Form("unknown"),    # "male" / "female" from the game
-    npc_id: str = Form("0"),              # Unique per in-game ped (keeps persona)
-    npc_type: str = Form("unknown"),      # Ped type: cop, gang1, emergency, civmale...
+    audio: UploadFile = File(None),
+    text: str = Form(None),
+    npc_model: str = Form("unknown"),
+    npc_gender: str = Form("unknown"),
+    npc_id: str = Form("0"),
+    npc_type: str = Form("unknown"),
 ):
-    """
-    Main dialogue endpoint. Accepts EITHER:
-      - audio: A .wav file from the player's microphone
-      - text:  A typed string from the in-game text box
-    
-    Returns: Raw WAV audio bytes of the NPC's spoken response.
-    
-    The C++ engine will play this audio through OpenAL while the NPC
-    is frozen and facing the player.
-    """
-    
-    # =========================================================================
-    # STEP 1: Get the player's message (either from audio or text)
-    # =========================================================================
-    
-    player_text = ""
-    
+    """Take the player's speech (WAV) or text and return the NPC's reply as WAV."""
     if audio and audio.filename:
-        # --- Microphone path: transcribe audio with faster-whisper ---
-        log.info(f"Received audio file: {audio.filename} ({audio.content_type})")
-        
         audio_bytes = await audio.read()
-        log.info(f"Audio size: {len(audio_bytes)} bytes")
-        
-        # --- DEBUG: Save the last received audio so we can check what the mic captured ---
-        debug_path = os.path.join(os.path.dirname(__file__), "debug_last_recording.wav")
-        with open(debug_path, "wb") as dbg:
-            dbg.write(audio_bytes)
-        log.info(f"DEBUG: Saved recording to {debug_path}")
-        
-        # --- Silence check: Whisper hallucinates "You" / "Thank you" on silence ---
-        mic_silent = False
-        try:
-            with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
-                pcm = wf.readframes(wf.getnframes())
-            import array, math
-            samples = array.array("h", pcm)
-            if samples:
-                peak = max(abs(x) for x in samples)
-                rms = math.sqrt(sum(x * x for x in samples) / len(samples))
-                log.info(f"Mic level: RMS={rms:.1f}, peak={peak}")
-                if peak < 200:
-                    mic_silent = True
-                    log.warning("=" * 60)
-                    log.warning("MIC RECORDED SILENCE (no audio reached the game).")
-                    log.warning("Check Windows: Settings > Privacy & security > Microphone")
-                    log.warning("  - 'Let desktop apps access your microphone' = ON")
-                    log.warning("  - correct default input device / not muted")
-                    log.warning("Then run 'wsl --shutdown' in PowerShell and reopen WSL.")
-                    log.warning("=" * 60)
-        except Exception as e:
-            log.warning(f"Could not analyse audio level: {e}")
-
-        # Write to a temp file because faster-whisper needs a file path
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            tmp.write(audio_bytes)
-            tmp_path = tmp.name
-        
-        try:
-            if mic_silent:
-                # Don't feed silence to Whisper — it would hallucinate "You"
-                segments, info = [], None
-            else:
-                # Transcribe with faster-whisper
-                # NOTE: vad_filter disabled — the in-game mic recordings are short
-                # and often too quiet for Silero VAD, which was filtering out ALL
-                # speech as "silence".
-                segments, info = whisper_model.transcribe(
-                    tmp_path,
-                    beam_size=1,           # Greedy decoding = fastest
-                    language="en",         # Skip language detection
-                    vad_filter=False,      # DISABLED — was dropping all player speech
-                    # Hint Vice City names so Whisper spells them right
-                    initial_prompt=("Vice City, Malibu Club, Ocean Beach, Starfish Island, "
-                                    "Little Havana, Little Haiti, Washington Beach, Vice Point, "
-                                    "North Point Mall, Pole Position Club, VCPD, Tommy Vercetti."),
-                )
-
-            # Collect all transcribed text
-            player_text = " ".join(seg.text.strip() for seg in segments)
-            
-            # ---- Show clearly in terminal so we can verify ----
-            print(f"\n{'='*50}")
-            print(f"  PLAYER SAID: \"{player_text}\"")
-            print(f"{'='*50}\n")
-            log.info(f"Transcribed: '{player_text}'")
-            if info is not None:
-                log.info(f"Language: {info.language}, probability: {info.language_probability:.2f}")
-            
-        finally:
-            os.unlink(tmp_path)  # Clean up temp file
-    
+        if is_silent(audio_bytes):
+            log.warning("Recording is silent, check that the microphone is not muted")
+            player_text = ""
+        else:
+            player_text = transcribe(audio_bytes)
     elif text:
-        # --- Text box path: use the typed text directly ---
         player_text = text.strip()
-        log.info(f"Received text: '{player_text}'")
-    
     else:
-        return Response(
-            content=b"",
-            status_code=400,
-            headers={"X-Error": "No audio or text provided"},
-        )
-    
-    if not player_text:
-        log.warning("Transcription produced empty text, using fallback")
-        player_text = "Hey"
-    
-    # =========================================================================
-    # STEP 2: Generate NPC response with Groq (LLM)
-    # =========================================================================
-    
-    log.info(f"Sending to Groq ({GROQ_MODEL}): '{player_text}'")
-    
+        return Response(status_code=400, headers={"X-Error": "No audio or text provided"})
+
+    player_text = player_text or "Hey"
+    log.info(f"Player: {player_text}")
+
     npc = pick_personality(npc_id, npc_gender, npc_model, npc_type)
-    log.info(f"NPC ped: model={npc_model} type={npc_type} gender={npc_gender} id={npc_id} "
-             f"-> {npc['name']} [{npc['role']}] ({npc['gender']}, voice {npc['voice']})")
-    npc_response, npc_name = await get_llm_response(player_text, npc)
-    
-    # ---- Show NPC response clearly in terminal ----
-    print(f"  NPC [{npc_name}]: \"{npc_response}\"")
-    print(f"{'='*50}\n")
-    log.info(f"NPC ({npc_name}) says: '{npc_response}'")
-    
-    # =========================================================================
-    # STEP 3: Convert NPC response to speech with edge-tts
-    # =========================================================================
-    
-    log.info(f"Generating TTS with voice '{npc['voice']}'...")
-    
-    wav_bytes = await text_to_speech_wav(npc_response, npc["voice"],
-                                         npc.get("rate", "+15%"), npc.get("pitch", "+0Hz"))
-    log.info(f"TTS complete! WAV size: {len(wav_bytes)} bytes")
-    
-    # =========================================================================
-    # STEP 4: Return the WAV audio to the C++ engine
-    # =========================================================================
-    
+    log.info(f"NPC {npc_model} ({npc_type}, {npc_gender}) -> {npc['name']} [{npc['role']}], voice {npc['voice']}")
+
+    reply = await get_llm_response(player_text, npc)
+    log.info(f"{npc['name']}: {reply}")
+
+    wav_bytes = await text_to_speech_wav(reply, npc["voice"], npc["rate"], npc["pitch"])
+
     return Response(
         content=wav_bytes,
         media_type="audio/wav",
         headers={
-            "X-Player-Text": _header_safe(player_text),
-            "X-NPC-Response": _header_safe(npc_response),
+            "X-Player-Text": header_safe(player_text),
+            "X-NPC-Response": header_safe(reply),
         },
     )
 
 
-# =============================================================================
-# GROQ LLM — Generate NPC dialogue response
-# =============================================================================
-
-async def get_llm_response(player_text: str, npc: dict) -> tuple[str, str]:
-    """
-    Call the Groq API to generate an NPC response.
-    Returns (response_text, npc_name).
-    """
+async def get_llm_response(player_text: str, npc: dict) -> str:
     from groq import Groq
-    
+
     client = Groq(api_key=GROQ_API_KEY)
-    
-    # Pick a random personality for this NPC
-    system_prompt, npc_name = build_npc_prompt(npc), npc["name"]
-    log.info(f"NPC personality: {npc_name}")
-    
-    # Build the conversation messages
-    messages = [
-        {
-            "role": "system",
-            "content": system_prompt,
-        },
-        {
-            "role": "user",
-            "content": player_text,
-        },
-    ]
-    
     try:
-        # Non-streaming call (simpler, fast enough with Groq's speed)
-        chat_completion = client.chat.completions.create(
-            messages=messages,
+        completion = client.chat.completions.create(
             model=GROQ_MODEL,
-            temperature=0.95,       # High creativity for unique responses
-            max_tokens=200,         # Allow slightly longer responses
+            messages=[
+                {"role": "system", "content": build_npc_prompt(npc)},
+                {"role": "user", "content": player_text},
+            ],
+            temperature=0.95,
+            max_tokens=200,
             top_p=0.9,
         )
-        
-        response_text = chat_completion.choices[0].message.content.strip()
-        # Strip any <think>...</think> tags from reasoning models
-        import re
-        response_text = re.sub(r'<think>.*?</think>', '', response_text, flags=re.DOTALL).strip()
-        return response_text, npc_name
-        
     except Exception as e:
         log.error(f"Groq API error: {e}")
-        # Fallback response if API fails
-        return "Hey man, I can't talk right now. Leave me alone.", npc_name
+        return FALLBACK_REPLY
+
+    reply = completion.choices[0].message.content or ""
+    # Reasoning models may wrap their thinking in <think> tags.
+    reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL).strip()
+    return reply or FALLBACK_REPLY
 
 
-# =============================================================================
-# EDGE-TTS — Convert text to WAV audio
-# =============================================================================
-
-async def text_to_speech_wav(text: str, voice: str = TTS_VOICE,
+async def text_to_speech_wav(text: str, voice: str = DEFAULT_VOICE,
                              rate: str = "+15%", pitch: str = "+0Hz") -> bytes:
-    """
-    Convert text to speech using edge-tts (Microsoft Azure Neural voices).
-    
-    edge-tts is completely free with no API key required. It uses the same
-    neural voices as Microsoft Azure's TTS service but through the Edge
-    browser's public endpoint.
-    
-    The output is MP3, so we convert it to WAV (16-bit PCM, 22050 Hz, mono)
-    for easy playback in the game engine via OpenAL.
-    """
+    """Synthesize speech with edge-tts and return 22050 Hz mono 16-bit WAV."""
     import edge_tts
     from pydub import AudioSegment
-    
-    # Generate speech audio (edge-tts outputs MP3)
-    communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
-    
-    # Collect all MP3 chunks into a buffer
-    mp3_buffer = io.BytesIO()
-    async for chunk in communicate.stream():
+
+    mp3 = io.BytesIO()
+    async for chunk in edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).stream():
         if chunk["type"] == "audio":
-            mp3_buffer.write(chunk["data"])
-    
-    mp3_buffer.seek(0)
-    
-    # Convert MP3 → WAV using pydub (requires ffmpeg installed)
-    audio_segment = AudioSegment.from_mp3(mp3_buffer)
-    
-    # Resample to 22050 Hz mono 16-bit (matches GTA Vice City's audio format)
-    audio_segment = audio_segment.set_frame_rate(22050).set_channels(1).set_sample_width(2)
-    
-    # Export as WAV bytes
-    wav_buffer = io.BytesIO()
-    audio_segment.export(wav_buffer, format="wav")
-    
-    return wav_buffer.getvalue()
+            mp3.write(chunk["data"])
+    mp3.seek(0)
 
-
-# =============================================================================
-# RUN THE SERVER
-# =============================================================================
-# Start with:
-#   cd ~/reVC/ai_backend
-#   uvicorn main:app --host 0.0.0.0 --port 8000 --reload
-# =============================================================================
+    segment = AudioSegment.from_mp3(mp3).set_frame_rate(22050).set_channels(1).set_sample_width(2)
+    wav = io.BytesIO()
+    segment.export(wav, format="wav")
+    return wav.getvalue()
