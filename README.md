@@ -7,9 +7,10 @@
 **Created by Abhay Goudannavar and Suhaan Raqeeb Kavas**
 
 ## About the Project
-`aiVC-engine` is a heavily modified reverse-engineered Grand Theft Auto Vice City engine that integrates modern AI to bring NPCs to life. 
 
-Instead of pre-recorded generic voice lines, this engine allows you to walk up to any NPC, freeze them in place (by pressing `T`), and have a real-time, dynamic conversation. The game captures your microphone audio, sends it to a Python FastAPI backend for Whisper transcription, generates an intelligent response using a Large Language Model (LLM), and synthesizes a realistic voice using ElevenLabs before playing it back inside the game world.
+`aiVC-engine` is a modified, reverse-engineered GTA Vice City engine (based on reVC) that lets you talk to NPCs with your own voice.
+
+Walk up to any pedestrian, hold `T` and speak. The NPC stops, turns to face you and answers out loud, in character. A cop knows he is a cop, a Haitian gang member talks like one, a lifeguard talks about the beach, and every character has their own voice.
 
 ## Screenshots
 
@@ -18,49 +19,145 @@ Instead of pre-recorded generic voice lines, this engine allows you to walk up t
 ![screen_ 1613086989](https://user-images.githubusercontent.com/1521437/107714103-f38a7e00-6ccc-11eb-88a3-c8c2033c51d6.png)
 ![screen_ 1613087193](https://user-images.githubusercontent.com/1521437/107714106-f4bbab00-6ccc-11eb-96a9-13821d9b9684.png)
 
-## Development Setup & Contributing
+## How It Works
 
-To contribute to this engine and set it up on your own machine, you will need a legitimate copy of GTA Vice City to provide the game assets (models, textures, audio). The repository only contains the C++ source code for the engine itself.
-
-### Requirements:
-1. **WSL (Ubuntu) or Linux natively**: The engine relies on Linux tooling to build.
-2. **C++ Toolchain**: GCC, Make, CMake.
-3. **Libraries**: SDL2, OpenAL, libsndfile, mpg123, GLFW.
-4. **GTA Vice City Assets**: The original game files.
-
-### 1. Install Dependencies (Ubuntu/WSL)
-```bash
-sudo apt update
-sudo apt install build-essential cmake pkg-config libsdl2-dev libopenal-dev libsndfile1-dev libmpg123-dev libglfw3-dev
+```
+ Hold T near an NPC          Python backend (FastAPI)                     Back in the game
+ ───────────────────         ──────────────────────────────────────       ─────────────────
+ OpenAL mic capture   ──▶    faster-whisper   speech  ─▶ text             NPC frozen, facing
+ 16 kHz WAV over HTTP        Groq LLM         text    ─▶ reply      ──▶   the player while the
+                             edge-tts         reply   ─▶ voice (WAV)      reply plays (OpenAL)
 ```
 
-### 2. Clone the Repository
+1. **Capture** – While `T` is held, the engine records the microphone with OpenAL and freezes the nearest NPC.
+2. **Identify** – The engine sends the recording together with the NPC's ped type (cop, gang, medic, civilian...), model name and gender.
+3. **Transcribe** – The backend converts speech to text with faster-whisper.
+4. **Respond** – A character is chosen to match the NPC, and the Groq LLM writes a short reply in that character's voice. NPCs know their role but only bring it up when it is relevant.
+5. **Speak** – edge-tts turns the reply into speech using a voice that matches the character's gender.
+6. **Play** – The engine plays the reply on its own OpenAL context, so game sound and radio are unaffected, then lets the NPC walk away.
+
+## Features
+
+- Push-to-talk voice conversations with any pedestrian, up to 15 seconds per message
+- 17 civilian personalities with distinct voices, plus role-based characters for cops, SWAT, FBI, army, Vice Squad, medics, firefighters, every gang, security guards and job civilians (lifeguards, dock workers, construction workers, maids, tourists...)
+- Male NPCs get male voices and female NPCs get female voices
+- The same NPC keeps the same name and voice for the whole session
+- Characters live in 1986 Vice City and reference its places, gangs and events
+- Silent recordings (for example a muted microphone) are detected and reported instead of being sent to speech recognition
+
+## Tech Stack
+
+| Part | Technology |
+|---|---|
+| Game engine | C++ (reVC), librw, GLFW, SDL2 |
+| Audio capture and playback | OpenAL Soft |
+| Game ↔ backend communication | cpp-httplib (multipart HTTP on a background thread) |
+| Backend server | Python, FastAPI, Uvicorn |
+| Speech to text | faster-whisper (`base.en`, runs locally on CPU) |
+| Dialogue | Groq API (LLM) |
+| Text to speech | edge-tts (Microsoft neural voices), pydub + ffmpeg |
+
+## Project Structure
+
+| Path | Description |
+|---|---|
+| `src/extras/AINpcDialogue.cpp` | Microphone capture, request to the backend, playback of the NPC reply |
+| `src/peds/PlayerPed.cpp` | `T` key handling, picking the nearest NPC, freezing it during the conversation |
+| `src/core/Game.cpp` | Initialises, updates and shuts down the dialogue system |
+| `ai_backend/main.py` | FastAPI backend: transcription, characters and roles, LLM reply, voice synthesis |
+
+## How We Built It
+
+1. Started from the reVC engine and added a push-to-talk hook in the player update loop that finds the nearest NPC and freezes it.
+2. Added microphone capture with OpenAL and sent the recording to a local FastAPI backend with cpp-httplib, on a background thread so the game never stutters.
+3. Built the backend pipeline: faster-whisper for speech recognition, the Groq API for dialogue and edge-tts for speech.
+4. Played the reply through a separate OpenAL context so it never interferes with the game's own audio.
+5. Wrote personalities for Vice City residents, then made NPCs role-aware using the game's ped types and model names, with gender-matched voices.
+6. Fixed issues found while testing: long recordings being cut off, Whisper inventing words from silence, and line breaks in replies breaking HTTP headers.
+
+## Setup
+
+You need a legitimate copy of GTA Vice City for the game assets (models, textures, audio). This repository only contains the engine source code and the AI backend.
+
+### Requirements
+
+- Linux, or WSL (Ubuntu) on Windows
+- GCC, CMake, Make
+- SDL2, OpenAL, libsndfile, mpg123, GLFW
+- Python 3.10+ and ffmpeg
+- A free Groq API key from [console.groq.com/keys](https://console.groq.com/keys)
+
+### 1. Install dependencies (Ubuntu/WSL)
+
+```bash
+sudo apt update
+sudo apt install build-essential cmake pkg-config libsdl2-dev libopenal-dev \
+    libsndfile1-dev libmpg123-dev libglfw3-dev python3-venv ffmpeg
+```
+
+### 2. Clone the repository
+
 ```bash
 git clone https://github.com/abhaygoudannavar/aiVC-engine.git
 cd aiVC-engine
 ```
 
-### 3. Build the Engine
+### 3. Build the engine
+
 ```bash
 mkdir -p build
 cd build
 cmake ..
 cmake --build . --parallel
 ```
-This will compile the engine and output a binary in `build/src/reVC`.
 
-### 4. Running the Game
-To run the game, your terminal's "current working directory" MUST be inside the folder containing your original GTA Vice City game assets.
+This produces the game binary at `build/src/reVC`.
+
+### 4. Set up the AI backend
+
+```bash
+cd ai_backend
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+export GROQ_API_KEY="your_groq_api_key"
+```
+
+## Running
+
+Start the backend in one terminal:
+
+```bash
+cd aiVC-engine/ai_backend
+source venv/bin/activate
+uvicorn main:app --host 0.0.0.0 --port 8000
+```
+
+Start the game in a second terminal. The working directory must be your GTA Vice City folder:
 
 ```bash
 cd /path/to/your/GTA_VC_1.0_Assets
 /path/to/aiVC-engine/build/src/reVC
 ```
 
-### Contributing
-We welcome contributions! The primary areas of ongoing development include:
-- `src/peds/PlayerPed.cpp` - Interaction logic and key hooks
-- Connecting C++ to the Python FastAPI backend
-- OpenAL audio capture
+In game, walk up to an NPC, **hold `T`**, speak, and **release `T`**. The backend terminal shows what you said and what the NPC replied.
 
-Feel free to fork the repository and submit pull requests.
+## Troubleshooting
+
+- **The NPC always replies as if you said nothing** – The game terminal shows `Recording is silent`. Make sure the microphone is not muted in Windows sound settings (Recording devices) and that desktop apps are allowed to use the microphone, then run `wsl --shutdown` and reopen WSL.
+- **`Could not reach the backend`** – The backend is not running on port 8000.
+- **Choppy NPC voice with Bluetooth earphones** – Windows switches Bluetooth headsets to low-quality hands-free mode while their microphone is in use. Use the laptop microphone or wired earphones.
+
+## Contributing
+
+Contributions are welcome. The main areas of development are:
+
+- `src/peds/PlayerPed.cpp` – interaction logic and key hooks
+- `src/extras/AINpcDialogue.cpp` – audio capture, playback and backend communication
+- `ai_backend/main.py` – characters, roles and the AI pipeline
+
+Fork the repository and open a pull request.
+
+## Credits
+
+Built on top of the reVC reverse-engineering project by the re3 team. GTA Vice City is a trademark of Rockstar Games; this project does not include any game assets.
