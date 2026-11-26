@@ -1,17 +1,4 @@
-// =============================================================================
-// AINpcDialogue.cpp — AI-powered NPC dialogue for reVC
-//
-// Flow:
-//   1. Hold T → microphone capture starts via OpenAL Capture
-//   2. Release T → WAV is built and POSTed to the Python backend
-//   3. Update() polls for the response; when ready, feeds WAV bytes
-//      to a DEDICATED OpenAL context for playback (separate from game audio)
-//   4. While playing, IsPlaying() returns true so the NPC stays frozen
-// =============================================================================
-
 #include "AINpcDialogue.h"
-
-// Standard library
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -61,6 +48,31 @@ enum class DialogueState {
     PLAYING
 };
 static std::atomic<DialogueState> s_state{DialogueState::IDLE};
+
+// Info about the NPC we're talking to (sent to the backend with the audio)
+static std::string s_npcGender = "unknown";
+static std::string s_npcModel  = "unknown";
+static std::string s_npcId     = "0";
+static std::string s_npcType   = "unknown";
+
+// Must match ePedType order in peds/PedType.h
+static const char* const kPedTypeNames[] = {
+    "player1", "player2", "player3", "player4",
+    "civmale", "civfemale", "cop",
+    "gang1", "gang2", "gang3", "gang4", "gang5", "gang6", "gang7", "gang8", "gang9",
+    "emergency", "fireman", "criminal", "unused1", "prostitute", "special", "unused2",
+};
+
+void AINpcDialogue::SetTargetNpc(bool isFemale, const char* modelName, int pedType, uintptr_t npcId)
+{
+    s_npcGender = isFemale ? "female" : "male";
+    const int numTypes = (int)(sizeof(kPedTypeNames) / sizeof(kPedTypeNames[0]));
+    s_npcType = (pedType >= 0 && pedType < numTypes) ? kPedTypeNames[pedType] : "unknown";
+    s_npcModel  = (modelName && *modelName) ? modelName : "unknown";
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%llx", (unsigned long long)npcId);
+    s_npcId = buf;
+}
 
 // =============================================================================
 // WAV file builder (packages raw PCM into a valid WAV in memory)
@@ -163,6 +175,23 @@ static void LeavePlaybackContext()
 }
 
 // =============================================================================
+// Mic draining: OpenAL's capture ring buffer only holds a few seconds, so we
+// pull samples out every frame while recording (otherwise long clips get cut).
+// =============================================================================
+static const size_t kMaxRecordSamples = 16000 * 15;   // hard cap: 15 seconds
+
+static void DrainCapture()
+{
+    if (!s_captureDevice) return;
+    ALCint avail = 0;
+    alcGetIntegerv(s_captureDevice, ALC_CAPTURE_SAMPLES, 1, &avail);
+    if (avail <= 0) return;
+    size_t old = s_micBuffer.size();
+    s_micBuffer.resize(old + (size_t)avail);
+    alcCaptureSamples(s_captureDevice, s_micBuffer.data() + old, avail);
+}
+
+// =============================================================================
 // Init / Shutdown
 // =============================================================================
 
@@ -204,11 +233,12 @@ void AINpcDialogue::Init()
         nullptr,          // default mic
         16000,            // 16 kHz sample rate
         AL_FORMAT_MONO16, // 16-bit mono
-        16000 * 5         // buffer for up to 5 seconds
+        16000 * 5         // ring buffer; drained every frame in Update()
     );
 
     if (s_captureDevice) {
-        printf("[AINpc] Microphone opened successfully!\n");
+        const char* micName = alcGetString(s_captureDevice, ALC_CAPTURE_DEVICE_SPECIFIER);
+        printf("[AINpc] Microphone opened successfully: %s\n", micName ? micName : "(unknown)");
     } else {
         printf("[AINpc] WARNING: Could not open microphone. Text-only mode.\n");
     }
@@ -253,7 +283,10 @@ void AINpcDialogue::Shutdown()
         s_playDevice = nullptr;
     }
 
-    // Wait for any running HTTP thread
+    // Wait for any running HTTP thread to finish before tearing down.
+    // If the thread was detached (normal path), just give it a moment
+    // to notice s_httpBusy and wind down; it's safe either way since
+    // it only writes to atomic/mutex-guarded statics.
     if (s_httpThread.joinable()) {
         s_httpThread.join();
     }
@@ -299,18 +332,22 @@ void AINpcDialogue::StopAndSend()
     alcCaptureStop(s_captureDevice);
     s_isRecording = false;
 
-    // Drain all remaining samples from the capture buffer
-    ALCint samplesAvailable = 0;
-    alcGetIntegerv(s_captureDevice, ALC_CAPTURE_SAMPLES, 1, &samplesAvailable);
-
-    if (samplesAvailable > 0) {
-        s_micBuffer.resize(samplesAvailable);
-        alcCaptureSamples(s_captureDevice, s_micBuffer.data(), samplesAvailable);
-    }
+    // Drain whatever is left in the capture buffer (appends to s_micBuffer)
+    DrainCapture();
+    if (s_micBuffer.size() > kMaxRecordSamples)
+        s_micBuffer.resize(kMaxRecordSamples);
 
     printf("[AINpc] Recording stopped. Got %zu samples (%.1f seconds)\n",
            s_micBuffer.size(), s_micBuffer.size() / 16000.0f);
     fflush(stdout);
+
+    {
+        int peak = 0;
+        for (int16_t v : s_micBuffer) { int a = v < 0 ? -(int)v : v; if (a > peak) peak = a; }
+        printf("[AINpc] Mic peak level: %d%s\n", peak,
+               peak < 200 ? "  <-- SILENT! Windows mic is not reaching WSL (check mic privacy / default input device)" : "");
+        fflush(stdout);
+    }
 
     if (s_micBuffer.size() < 1600) {  // Less than 0.1 seconds
         printf("[AINpc] Recording too short, ignoring.\n");
@@ -331,16 +368,23 @@ void AINpcDialogue::StopAndSend()
     s_httpBusy.store(true);
     s_responseReady.store(false);
 
-    // Fire the HTTP request on a background thread so the game doesn't freeze
+    // Fire the HTTP request on a background thread so the game doesn't freeze.
+    // IMPORTANT: We detach any old thread instead of join()ing it, because
+    // join() blocks the calling (game-loop) thread until the HTTP request
+    // finishes, which freezes the entire game for seconds.
     if (s_httpThread.joinable()) {
-        s_httpThread.join();
+        s_httpThread.detach();
     }
 
-    s_httpThread = std::thread([wavData = std::move(wavData)]() {
+    s_httpThread = std::thread([wavData = std::move(wavData),
+                                npcGender = s_npcGender,
+                                npcModel  = s_npcModel,
+                                npcId     = s_npcId,
+                                npcType   = s_npcType]() {
         printf("[AINpc] HTTP thread started...\n");
         fflush(stdout);
 
-        httplib::Client cli("localhost", 8000);
+        httplib::Client cli("http://127.0.0.1:8000");
         cli.set_connection_timeout(5);    // 5 second connect timeout
         cli.set_read_timeout(30);         // 30 second read timeout (TTS can be slow)
 
@@ -348,6 +392,10 @@ void AINpcDialogue::StopAndSend()
         httplib::UploadFormDataItems items = {
             { "audio", std::string(wavData.begin(), wavData.end()),
               "recording.wav", "audio/wav" },
+            { "npc_gender", npcGender, "", "" },
+            { "npc_model",  npcModel,  "", "" },
+            { "npc_id",     npcId,     "", "" },
+            { "npc_type",   npcType,   "", "" },
         };
 
         auto res = cli.Post("/chat", items);
@@ -380,6 +428,17 @@ void AINpcDialogue::StopAndSend()
 
 void AINpcDialogue::Update()
 {
+    // Keep pulling mic samples while T is held so the OpenAL ring buffer
+    // never overflows; auto-send if the player talks past the hard cap.
+    if (s_isRecording) {
+        DrainCapture();
+        if (s_micBuffer.size() >= kMaxRecordSamples) {
+            printf("[AINpc] Max recording length reached, sending.\n");
+            fflush(stdout);
+            StopAndSend();
+        }
+    }
+
     if (!s_playContext) return;  // No playback device available
 
     // Check if we got an HTTP response and need to start playback

@@ -22,6 +22,10 @@ public:
     // Call once at game shutdown
     static void Shutdown();
 
+    // Tell the backend who we're talking to (gender + model name + ped type
+    // pick the role/personality/voice; npcId keeps the same persona per ped).
+    static void SetTargetNpc(bool isFemale, const char* modelName, int pedType, uintptr_t npcId);
+
     // Start recording microphone audio (called when T is pressed)
     static void StartRecording();
 

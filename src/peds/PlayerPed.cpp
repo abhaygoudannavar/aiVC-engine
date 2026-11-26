@@ -24,6 +24,7 @@
 #include "PedPlacement.h"
 #include "VarConsole.h"
 #include "SaveBuf.h"
+#include "ModelInfo.h"
 #include "../extras/AINpcDialogue.h"
 
 #define PAD_MOVE_TO_GAME_WORLD_MOVE 60.0f
@@ -1729,6 +1730,11 @@ CPlayerPed::ProcessControl(void)
 			}
 			if (nearest) {
 				pFrozenNpc = nearest;
+				CBaseModelInfo *mi = CModelInfo::GetModelInfo(nearest->GetModelIndex());
+				AINpcDialogue::SetTargetNpc(nearest->IsFemale(),
+				                            mi ? mi->GetModelName() : nil,
+				                            (int)nearest->m_nPedType,
+				                            (uintptr_t)nearest);
 				AINpcDialogue::StartRecording();
 			}
 		} 
