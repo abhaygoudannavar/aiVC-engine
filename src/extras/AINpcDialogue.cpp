@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -157,6 +158,13 @@ static void DrainCapture()
 
 void AINpcDialogue::Init()
 {
+#ifndef _WIN32
+    // The default ~60 ms PulseAudio buffer underruns on WSLg's audio bridge and the
+    // NPC voice crackles. Only devices opened after this point are affected, so the
+    // game's own audio device keeps its settings.
+    setenv("PULSE_LATENCY_MSEC", "150", 0);
+#endif
+
     s_playDevice = alcOpenDevice(nullptr);
     if (s_playDevice)
         s_playContext = alcCreateContext(s_playDevice, nullptr);
