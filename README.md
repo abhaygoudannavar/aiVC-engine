@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="logo.png" alt="aiVC logo" width="300">
+  <img src="aivc-sticker.gif" alt="aiVC" width="320">
 </p>
 
-# aiVC Engine (GTA Vice City AI Mod)
+# aiVC Engine
 
 **Created by Abhay Goudannavar and Suhaan Raqeeb Kavas**
 
