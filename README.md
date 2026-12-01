@@ -30,11 +30,11 @@ Walk up to any pedestrian, hold `T` and speak. The NPC stops, turns to face you 
 ```
 
 1. **Capture** – While `T` is held, the engine records the microphone with OpenAL and freezes the nearest NPC.
-2. **Identify** – The engine sends the recording together with the NPC's ped type (cop, gang, medic, civilian...), model name and gender.
+2. **Identify** – The engine sends the recording together with the NPC's ped type (cop, gang, medic, civilian...), model name and gender, plus what the NPC can perceive: the in-game time and weather, the player's wanted level, weapon, vehicle, health and current district.
 3. **Transcribe** – The backend converts speech to text with faster-whisper.
-4. **Respond** – A character is chosen to match the NPC, and the Groq LLM writes a short reply in that character's voice. NPCs know their role but only bring it up when it is relevant.
+4. **Respond** – A character is chosen to match the NPC, and the Groq LLM writes a short reply in that character's voice, together with an action (run away, report a crime, hand over money, follow the player...). General-knowledge questions are first answered by a separate, more accurate model so the character never gets facts wrong.
 5. **Speak** – edge-tts turns the reply into speech using a voice that matches the character's gender.
-6. **Play** – The engine plays the reply on its own OpenAL context, so game sound and radio are unaffected, then lets the NPC walk away.
+6. **Play** – The engine plays the reply on its own OpenAL context, so game sound and radio are unaffected, and carries out the NPC's action at the same moment.
 
 ## Features
 
@@ -43,6 +43,12 @@ Walk up to any pedestrian, hold `T` and speak. The NPC stops, turns to face you 
 - Male NPCs get male voices and female NPCs get female voices
 - The same NPC keeps the same name and voice for the whole session
 - Characters live in 1986 Vice City and reference its places, gangs and events
+- **Crime has consequences** – confess or threaten a crime to a police officer and your wanted level goes up; the police respond as they normally would
+- **Threats scare people** – tell a civilian you will hurt them and they scream and run, exactly as if you had attacked them
+- **Ask for money** – some NPCs hand over $5 to $20 and your cash goes up; others refuse in their own words
+- **Recruit backup** – ask a gang member or criminal to come with you and they follow you, ride in your car and fight alongside you; tell them to go home to dismiss them
+- **NPCs see you** – they notice the weapon in your hand, the car you are in and your injuries, and give directions from the district you are actually in
+- **World awareness** – NPCs know the in-game time and weather, and can answer general-knowledge questions about history, sports, politics and world affairs accurately
 - Silent recordings (for example a muted microphone) are detected and reported instead of being sent to speech recognition
 
 ## Tech Stack
@@ -54,7 +60,7 @@ Walk up to any pedestrian, hold `T` and speak. The NPC stops, turns to face you 
 | Game ↔ backend communication | cpp-httplib (multipart HTTP on a background thread) |
 | Backend server | Python, FastAPI, Uvicorn |
 | Speech to text | faster-whisper (`base.en`, runs locally on CPU) |
-| Dialogue | Groq API (LLM) |
+| Dialogue | Groq API (`qwen3.8-27b` for characters, `gpt-oss-120b` for facts), JSON replies with actions |
 | Text to speech | edge-tts (Microsoft neural voices), pydub + ffmpeg |
 
 ## Project Structure
@@ -73,7 +79,9 @@ Walk up to any pedestrian, hold `T` and speak. The NPC stops, turns to face you 
 3. Built the backend pipeline: faster-whisper for speech recognition, the Groq API for dialogue and edge-tts for speech.
 4. Played the reply through a separate OpenAL context so it never interferes with the game's own audio.
 5. Wrote personalities for Vice City residents, then made NPCs role-aware using the game's ped types and model names, with gender-matched voices.
-6. Fixed issues found while testing: long recordings being cut off, Whisper inventing words from silence, and line breaks in replies breaking HTTP headers.
+6. Made the replies structured: the LLM returns JSON with a reply and an action, the backend checks the action against the NPC's role, and the engine carries it out through the game's own systems (wanted level, flee and follow objectives, player money).
+7. Gave NPCs eyes and a clock: the engine reports the time, weather, district and the player's weapon, vehicle and health, and NPCs react to them.
+8. Fixed issues found while testing: long recordings being cut off, Whisper inventing words from silence, line breaks breaking HTTP headers, crackling NPC audio on WSL, and wrong answers to factual questions.
 
 ## Setup
 
