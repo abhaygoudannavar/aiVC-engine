@@ -10,7 +10,9 @@ Run with:
 """
 
 import array
+import datetime
 import io
+import json
 import logging
 import math
 import os
@@ -28,6 +30,8 @@ log = logging.getLogger("aivc")
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
+# Used only to answer general-knowledge questions; it is more accurate on facts.
+FACT_MODEL = os.environ.get("FACT_MODEL", "openai/gpt-oss-120b")
 
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL_SIZE", "base.en")
 WHISPER_DEVICE = os.environ.get("WHISPER_DEVICE", "cpu")
@@ -39,6 +43,28 @@ WHISPER_PROMPT = (
 )
 
 DEFAULT_VOICE = "en-US-GuyNeural"
+POLICE_ROLES = {"cop", "swat", "fbi", "army", "vice"}
+MONEY_AMOUNTS = (5, 10, 15, 20)
+# Chance that an NPC agrees to become the player's backup, by role
+RECRUIT_CHANCE = {
+    "gang_cuban": 0.85, "gang_haitian": 0.85, "gang_wannabe": 0.85, "gang_diaz": 0.85,
+    "gang_biker": 0.85, "gang_vercetti": 0.85, "gang": 0.85, "criminal": 0.85, "pimp": 0.85,
+    "security": 0.85, "dock": 0.4, "construction": 0.4, "bodybuilder": 0.4,
+}
+# Same order as eWeaponType in the game
+WEAPON_NAMES = [
+    "", "brass knuckles", "a screwdriver", "a golf club", "a nightstick", "a knife",
+    "a baseball bat", "a hammer", "a meat cleaver", "a machete", "a katana", "a chainsaw",
+    "a grenade", "a remote grenade", "tear gas", "a molotov cocktail", "a rocket", "a pistol",
+    "a .357 revolver", "a shotgun", "a SPAS-12 shotgun", "a stubby shotgun", "a Tec-9",
+    "an Uzi", "a silenced Ingram", "an MP5", "an M4 rifle", "a Ruger rifle", "a sniper rifle",
+    "a laser-scope sniper rifle", "a rocket launcher", "a flamethrower", "an M60 machine gun",
+    "a minigun", "a detonator", "a helicopter cannon", "a camera",
+]
+WEATHER_NAMES = {
+    "sunny": "sunny", "cloudy": "cloudy", "rainy": "rainy", "foggy": "foggy",
+    "extra_sunny": "hot and very sunny", "hurricane": "a hurricane",
+}
 SILENCE_PEAK_THRESHOLD = 200
 FALLBACK_REPLY = "Hey man, I can't talk right now. Leave me alone."
 
@@ -48,7 +74,9 @@ whisper_model = None
 NPC_BASE_PROMPT = """You are {name}, a person out on the street in Vice City, 1986.
 {backstory}
 {role}
-A stranger just walked up to you on the street and started talking.
+Right now it is {clock} and the weather is {weather}.{wanted}
+{surroundings}
+A stranger just walked up to you on the street and started talking.{following}
 
 RULES (follow these strictly):
 - Keep responses to 1-3 sentences. You're having a street conversation, not writing an essay.
@@ -57,14 +85,57 @@ RULES (follow these strictly):
   But DON'T announce your job or backstory unprompted. Only talk about it when the stranger
   asks about you, your work, or something your role makes you the right person to answer
   (e.g. a cop asked about crime, a medic asked about an injury). Otherwise just react naturally.
-- You LIVE in Vice City — you can casually reference real locations: Ocean Beach, Malibu Club,
-  Starfish Island, Pole Position Club, Little Havana, Little Haiti, Washington Beach,
-  North Point Mall, Hyman Stadium, Vice Point, Downtown, Leaf Links, Escobar International.
+- If asked the time or about the weather, answer using the time and weather above.
+- React to what you can see about the stranger the way your character would. A weapon in their
+  hand is impossible to ignore: unless you're a gangster or a cop, it scares you and you say so.
+  If they're bleeding, you notice and react. A flashy car impresses people. Don't list everything
+  you see, just react to what stands out. If they ask about something you can see (their car,
+  their weapon, how they look), answer about that thing and call it by name.
+- When giving directions, start from where you both are right now.
+- You know Vice City well. The east island has Ocean Beach in the south, Washington Beach in
+  the middle and Vice Point in the north, where the Malibu Club and North Point Mall are.
+  Starfish Island sits between the two main islands. The west island has Little Havana,
+  Little Haiti, Downtown with Hyman Stadium in the north, and Escobar International airport.
 - You know the world: cocaine trade, Cubans vs Haitians, VCPD corruption, Love Fist concerts,
   speedboat races, Hawaiian shirts, art deco hotels, Vice City News, Congressman Alex Shrub.
-- You DON'T know you're in a game. This is your real life in 1986.
+- You are also well read. If the stranger asks a general knowledge question (history such as
+  the World Wars, sports such as football, the FIFA World Cup or cricket, politics anywhere in
+  the world including India, science, geography or current world affairs, even after 1986),
+  answer it correctly and specifically in your own voice, in up to 4 sentences. Never invent facts.
+- You DON'T know you're in a game. This is your real life.
 - NEVER use asterisks, stage directions, emojis, or describe actions. Just talk naturally.
-- Do NOT think out loud, reason step by step, or add disclaimers. Just respond in character."""
+- Do NOT think out loud, reason step by step, or add disclaimers. Just respond in character.
+
+{actions}
+
+Respond ONLY with a JSON object: {{"reply": "<what you say>", "action": "<one of the actions above>"}}{money_decision}"""
+
+FACT_PROMPT = """Today's real date is {today}.
+If the message below asks a factual general-knowledge question (history, sports, politics,
+science, geography, world affairs...), answer it correctly in one or two short sentences.
+Words like "last", "latest", "current" or "now" refer to today's real date, not the past.
+If your knowledge might be out of date, give the most recent fact you know and its year.
+If the message is NOT such a question (small talk, the time or weather, requests, threats,
+questions about the listener or about Vice City), reply with exactly: NONE"""
+
+POLICE_ACTIONS = """ACTIONS (pick exactly one):
+- "report_crime": the stranger confesses to, plans, or threatens a crime (robbery, murder,
+  assault, theft, drugs, threatening you...). You are police: react like an officer about to
+  arrest them.
+- "none": anything else. You never hand out money."""
+
+CIVILIAN_ACTIONS = """ACTIONS (pick exactly one):
+- "flee": the stranger SAYS they will kill, hurt or attack you. Just carrying a weapon is not a
+  threat; only words count. You are terrified: your reply is a
+  short frightened shout as you run away.
+- "give_money": the stranger asks you for money and you hand some over.
+- "refuse_money": the stranger asks you for money and you say no.
+- "follow": the stranger asks you to come with them, back them up, join their crew or help them
+  fight, and you agree.
+- "dismiss": you are already following the stranger and they tell you to leave or go home;
+  you agree and head off.
+- "none": anything else."""
+
 
 # Civilian personalities. Each has its own edge-tts voice; rate and pitch keep
 # voices distinct when the same base voice is reused.
@@ -318,6 +389,11 @@ def pick_personality(npc_id: str, npc_gender: str, npc_model: str,
         base = random.choice([p for p in pool if p["name"] not in used] or pool)
         npc = dict(base, role="civilian", activity=activity)
 
+    npc["generous"] = npc["role"] not in POLICE_ROLES and random.random() < 0.5
+    npc["recruitable"] = (npc["role"] not in POLICE_ROLES
+                          and random.random() < RECRUIT_CHANCE.get(npc["role"], 0.1))
+    npc["money"] = random.choice(MONEY_AMOUNTS)
+
     if key:
         if len(_npc_assignments) > 200:
             _npc_assignments.clear()
@@ -325,9 +401,75 @@ def pick_personality(npc_id: str, npc_gender: str, npc_model: str,
     return npc
 
 
-def build_npc_prompt(npc: dict) -> str:
-    return NPC_BASE_PROMPT.format(name=npc["name"], backstory=npc["backstory"],
-                                  role=npc.get("activity", ""))
+def format_clock(game_time: str) -> str:
+    """'21:05' -> '9:05 PM'."""
+    try:
+        hours, minutes = (int(x) for x in game_time.split(":"))
+    except ValueError:
+        return "daytime"
+    suffix = "AM" if hours < 12 else "PM"
+    return f"{hours % 12 or 12}:{minutes:02d} {suffix}"
+
+
+def describe_surroundings(weapon: int, vehicle: str, health: int, armour: int, zone: str) -> str:
+    """What the NPC can see about the player, as a short paragraph."""
+    seen = []
+    if 0 < weapon < len(WEAPON_NAMES) and WEAPON_NAMES[weapon]:
+        seen.append(f"The stranger is carrying {WEAPON_NAMES[weapon]} openly (held at their side, not aimed at you).")
+    if vehicle:
+        seen.append(f"The stranger is sitting in a {vehicle.title()}.")
+    if health < 30:
+        seen.append("The stranger is bleeding badly from fresh wounds; their shirt is soaked in blood.")
+    elif health < 60:
+        seen.append("The stranger looks beaten up.")
+    if armour > 0:
+        seen.append("The stranger is wearing a bulletproof vest.")
+    if zone:
+        seen.append(f"You are both in {zone.title()}.")
+    return " ".join(seen)
+
+
+def build_npc_prompt(npc: dict, game_time: str, weather: str, wanted_level: int,
+                     surroundings: str = "") -> str:
+    money_decision = ""
+    if npc["role"] in POLICE_ROLES:
+        actions = POLICE_ACTIONS
+    else:
+        actions = CIVILIAN_ACTIONS
+        if npc.get("following"):
+            money_decision += (
+                "\n\nIMPORTANT: you are the stranger's backup right now. If they tell you to leave, go "
+                "home or that they don't need you anymore, agree and use \"dismiss\".")
+        elif npc["recruitable"]:
+            money_decision += (
+                "\n\nIMPORTANT, this overrides your personality: you like this stranger's style. If they "
+                "ask you to come with them, back them up or help them in a fight, you agree "
+                "enthusiastically and use \"follow\".")
+        else:
+            money_decision += (
+                "\n\nIMPORTANT: if the stranger asks you to come with them or back them up, you refuse.")
+        if npc["generous"]:
+            money_decision += (
+                f"\n\nIMPORTANT, this overrides your personality: today you are in a good mood. If the "
+                f"stranger asks for money in any way, you ALWAYS give them exactly ${npc['money']}, "
+                f"grumbling if that suits you, say the amount out loud, and use \"give_money\".")
+        else:
+            money_decision += (
+                "\n\nIMPORTANT: you never hand strangers money. If the stranger asks for money in "
+                "any way, refuse in your own words without giving anything, and use \"refuse_money\".")
+
+    wanted = ""
+    if wanted_level > 0:
+        wanted = f" Police sirens are around: the stranger is wanted by the cops ({wanted_level} star{'s' if wanted_level > 1 else ''})."
+
+    return NPC_BASE_PROMPT.format(
+        name=npc["name"], backstory=npc["backstory"], role=npc.get("activity", ""),
+        clock=format_clock(game_time), weather=WEATHER_NAMES.get(weather, "warm and clear"),
+        wanted=wanted, actions=actions, money_decision=money_decision,
+        surroundings=surroundings,
+        following=(" You are currently their backup, following them around."
+                   if npc.get("following") else ""),
+    )
 
 
 @asynccontextmanager
@@ -346,7 +488,7 @@ async def lifespan(app: FastAPI):
         whisper_model = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
 
     if GROQ_API_KEY:
-        log.info(f"Groq model: {GROQ_MODEL}")
+        log.info(f"Groq models: {GROQ_MODEL} (dialogue), {FACT_MODEL} (facts)")
     else:
         log.warning("GROQ_API_KEY is not set, NPC replies will fail")
 
@@ -413,6 +555,14 @@ async def chat(
     npc_gender: str = Form("unknown"),
     npc_id: str = Form("0"),
     npc_type: str = Form("unknown"),
+    game_time: str = Form(""),
+    weather: str = Form(""),
+    wanted_level: int = Form(0),
+    player_weapon: int = Form(0),
+    player_vehicle: str = Form(""),
+    player_health: int = Form(100),
+    player_armour: int = Form(0),
+    player_zone: str = Form(""),
 ):
     """Take the player's speech (WAV) or text and return the NPC's reply as WAV."""
     if audio and audio.filename:
@@ -433,8 +583,23 @@ async def chat(
     npc = pick_personality(npc_id, npc_gender, npc_model, npc_type)
     log.info(f"NPC {npc_model} ({npc_type}, {npc_gender}) -> {npc['name']} [{npc['role']}], voice {npc['voice']}")
 
-    reply = await get_llm_response(player_text, npc)
+    surroundings = describe_surroundings(player_weapon, player_vehicle, player_health,
+                                         player_armour, player_zone)
+    if surroundings:
+        log.info(f"Sees: {surroundings}")
+    system_prompt = build_npc_prompt(npc, game_time, weather, wanted_level, surroundings)
+    fact = await lookup_fact(player_text)
+    if fact:
+        log.info(f"Fact: {fact}")
+        system_prompt += (
+            "\n\nVERIFIED FACT for the stranger's question (it is about the real world today, not "
+            f"1986; use it and do not contradict it): {fact}")
+
+    reply, action = await get_llm_response(player_text, system_prompt)
+    action, amount = validate_action(action, npc, player_text, reply)
     log.info(f"{npc['name']}: {reply}")
+    if action != "none":
+        log.info(f"Action: {action}" + (f" ${amount}" if amount else ""))
 
     wav_bytes = await text_to_speech_wav(reply, npc["voice"], npc["rate"], npc["pitch"])
 
@@ -444,11 +609,40 @@ async def chat(
         headers={
             "X-Player-Text": header_safe(player_text),
             "X-NPC-Response": header_safe(reply),
+            "X-NPC-Action": action,
+            "X-NPC-Amount": str(amount),
         },
     )
 
 
-async def get_llm_response(player_text: str, npc: dict) -> str:
+async def lookup_fact(player_text: str) -> str:
+    """Answer the factual part of a question accurately, or return '' if there is none."""
+    from groq import Groq
+
+    try:
+        completion = Groq(api_key=GROQ_API_KEY).chat.completions.create(
+            model=FACT_MODEL,
+            messages=[
+                {"role": "system", "content": FACT_PROMPT.format(today=datetime.date.today().strftime("%B %d, %Y"))},
+                {"role": "user", "content": player_text},
+            ],
+            temperature=0,
+            max_tokens=400,
+            reasoning_effort="low",
+        )
+    except Exception as e:
+        log.error(f"Groq API error during fact lookup: {e}")
+        return ""
+
+    fact = completion.choices[0].message.content or ""
+    fact = re.sub(r"<think>.*?</think>", "", fact, flags=re.DOTALL).strip()
+    # Threats and similar messages sometimes get a refusal instead of NONE.
+    if not fact or fact.upper().startswith("NONE") or re.match(r"(i[’']?m sorry|sorry|i can[’']?t)", fact, re.I):
+        return ""
+    return fact
+
+
+async def get_llm_response(player_text: str, system_prompt: str) -> tuple[str, str]:
     from groq import Groq
 
     client = Groq(api_key=GROQ_API_KEY)
@@ -456,21 +650,83 @@ async def get_llm_response(player_text: str, npc: dict) -> str:
         completion = client.chat.completions.create(
             model=GROQ_MODEL,
             messages=[
-                {"role": "system", "content": build_npc_prompt(npc)},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": player_text},
             ],
-            temperature=0.95,
-            max_tokens=200,
+            response_format={"type": "json_object"},
+            temperature=0.9,
+            max_tokens=400,
             top_p=0.9,
         )
     except Exception as e:
-        log.error(f"Groq API error: {e}")
-        return FALLBACK_REPLY
-
-    reply = completion.choices[0].message.content or ""
+        # The model sometimes answers in plain text instead of JSON; Groq rejects that
+        # but returns the text, which is still a usable reply.
+        failed = failed_generation(e)
+        if failed:
+            log.warning("Reply was not valid JSON, using it as plain text")
+            content = failed
+        else:
+            log.error(f"Groq API error: {e}")
+            return FALLBACK_REPLY, "none"
+    else:
+        content = completion.choices[0].message.content or ""
     # Reasoning models may wrap their thinking in <think> tags.
-    reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL).strip()
-    return reply or FALLBACK_REPLY
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+    try:
+        data = json.loads(content)
+        reply = str(data.get("reply", "")).replace("*", "").strip()
+        action = str(data.get("action", "none")).strip().lower()
+    except (json.JSONDecodeError, AttributeError):
+        reply, action = content, "none"
+    return reply or FALLBACK_REPLY, action
+
+
+def failed_generation(error: Exception) -> str:
+    """Text the model produced when Groq rejected it as invalid JSON, if any."""
+    body = getattr(error, "body", None)
+    if isinstance(body, dict):
+        body = body.get("error", body)
+        if isinstance(body, dict):
+            return str(body.get("failed_generation") or "")
+    return ""
+
+
+MONEY_WORDS = re.compile(r"\b(money|cash|dollars?|bucks?|change|spare|lend|loan|borrow)\b|\$", re.I)
+NUMBER_WORDS = {"five": 5, "ten": 10, "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50}
+
+
+def amount_in_reply(reply: str) -> int:
+    """The dollar amount the NPC says it is handing over, or 0.
+
+    Uses the last amount mentioned: "Five bucks? Here, take twenty" means twenty."""
+    amounts = []
+    for match in re.finditer(r"\b(\d{1,2})\b|\b(" + "|".join(NUMBER_WORDS) + r")\b", reply, re.I):
+        amount = int(match.group(1)) if match.group(1) else NUMBER_WORDS[match.group(2).lower()]
+        if 1 <= amount <= 50:
+            amounts.append(amount)
+    return amounts[-1] if amounts else 0
+
+
+def validate_action(action: str, npc: dict, player_text: str = "", reply: str = "") -> tuple[str, int]:
+    """Only allow actions that make sense for this NPC. Returns (action, amount)."""
+    if npc["role"] in POLICE_ROLES:
+        return ("report_crime", 0) if action == "report_crime" else ("none", 0)
+    if action == "flee":
+        npc["following"] = False
+        return "flee", 0
+    if action == "follow" and not npc.get("following"):
+        npc["following"] = True
+        return "follow", 0
+    if action == "dismiss" and npc.get("following"):
+        npc["following"] = False
+        return "dismiss", 0
+    if action in ("give_money", "refuse_money") and not MONEY_WORDS.search(player_text):
+        return "none", 0
+    if action == "give_money" and npc["generous"]:
+        return "give_money", amount_in_reply(reply) or npc["money"]
+    if action in ("give_money", "refuse_money"):
+        return "refuse_money", 0
+    return "none", 0
 
 
 async def text_to_speech_wav(text: str, voice: str = DEFAULT_VOICE,

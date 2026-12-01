@@ -19,7 +19,7 @@
 static const char*  kBackendUrl       = "http://127.0.0.1:8000";
 static const int    kMicSampleRate    = 16000;
 static const size_t kMaxRecordSamples = kMicSampleRate * 15;
-static const size_t kMinRecordSamples = kMicSampleRate / 10;
+static const size_t kMinRecordSamples = kMicSampleRate / 2;
 static const int    kSilencePeak      = 200;
 
 // Microphone capture
@@ -41,12 +41,35 @@ static std::mutex           s_responseMutex;
 static std::vector<uint8_t> s_responseWav;
 static std::atomic<bool>    s_responseReady{false};
 static std::atomic<bool>    s_httpBusy{false};
+static NpcAction            s_responseAction = NpcAction::None;
+static int                  s_responseAmount = 0;
+
+// Action of the reply that is currently playing, collected by TakeAction()
+static NpcAction s_pendingAction = NpcAction::None;
+static int       s_pendingAmount = 0;
 
 // Target NPC, sent along with the recording
 static std::string s_npcGender = "unknown";
 static std::string s_npcModel  = "unknown";
 static std::string s_npcType   = "unknown";
 static std::string s_npcId     = "0";
+
+// World state, sent along with the recording
+static std::string s_gameTime    = "";
+static std::string s_weather     = "";
+static std::string s_wantedLevel = "0";
+
+// What the NPC can see about the player
+static std::string s_playerWeapon  = "0";
+static std::string s_playerVehicle = "";
+static std::string s_playerHealth  = "100";
+static std::string s_playerArmour  = "0";
+static std::string s_playerZone    = "";
+
+// Same order as eWeatherType in renderer/Weather.h
+static const char* const kWeatherNames[] = {
+    "sunny", "cloudy", "rainy", "foggy", "extra_sunny", "hurricane",
+};
 
 // Same order as ePedType in peds/PedType.h
 static const char* const kPedTypeNames[] = {
@@ -244,6 +267,37 @@ void AINpcDialogue::SetTargetNpc(bool isFemale, const char* modelName, int pedTy
     s_npcId = id;
 }
 
+void AINpcDialogue::SetWorldState(int hours, int minutes, int weather, int wantedLevel)
+{
+    const int numWeathers = (int)(sizeof(kWeatherNames) / sizeof(kWeatherNames[0]));
+
+    char time[8];
+    snprintf(time, sizeof(time), "%02d:%02d", hours, minutes);
+    s_gameTime    = time;
+    s_weather     = (weather >= 0 && weather < numWeathers) ? kWeatherNames[weather] : "";
+    s_wantedLevel = std::to_string(wantedLevel);
+}
+
+void AINpcDialogue::SetPlayerState(int weapon, const char* vehicle, int health, int armour, const char* zone)
+{
+    s_playerWeapon  = std::to_string(weapon);
+    s_playerVehicle = vehicle ? vehicle : "";
+    s_playerHealth  = std::to_string(health);
+    s_playerArmour  = std::to_string(armour);
+    s_playerZone    = zone ? zone : "";
+}
+
+static NpcAction ParseAction(const std::string& name)
+{
+    if (name == "flee")         return NpcAction::Flee;
+    if (name == "report_crime") return NpcAction::ReportCrime;
+    if (name == "give_money")   return NpcAction::GiveMoney;
+    if (name == "refuse_money") return NpcAction::RefuseMoney;
+    if (name == "follow")       return NpcAction::Follow;
+    if (name == "dismiss")      return NpcAction::Dismiss;
+    return NpcAction::None;
+}
+
 void AINpcDialogue::StartRecording()
 {
     if (!s_captureDevice) {
@@ -274,7 +328,11 @@ static void SendToBackend(std::vector<uint8_t> wav)
     s_responseReady.store(false);
 
     s_httpThread = std::thread([wav = std::move(wav), gender = s_npcGender, model = s_npcModel,
-                                type = s_npcType, id = s_npcId]() {
+                                type = s_npcType, id = s_npcId, time = s_gameTime,
+                                weather = s_weather, wanted = s_wantedLevel,
+                                weapon = s_playerWeapon, vehicle = s_playerVehicle,
+                                health = s_playerHealth, armour = s_playerArmour,
+                                zone = s_playerZone]() {
         httplib::Client client(kBackendUrl);
         client.set_connection_timeout(5);
         client.set_read_timeout(30);
@@ -285,12 +343,22 @@ static void SendToBackend(std::vector<uint8_t> wav)
             { "npc_model",  model,  "", "" },
             { "npc_type",   type,   "", "" },
             { "npc_id",     id,     "", "" },
+            { "game_time",    time,    "", "" },
+            { "weather",      weather, "", "" },
+            { "wanted_level", wanted,  "", "" },
+            { "player_weapon",  weapon,  "", "" },
+            { "player_vehicle", vehicle, "", "" },
+            { "player_health",  health,  "", "" },
+            { "player_armour",  armour,  "", "" },
+            { "player_zone",    zone,    "", "" },
         };
 
         auto res = client.Post("/chat", form);
         if (res && res->status == 200) {
             std::lock_guard<std::mutex> lock(s_responseMutex);
             s_responseWav.assign(res->body.begin(), res->body.end());
+            s_responseAction = ParseAction(res->get_header_value("X-NPC-Action"));
+            s_responseAmount = atoi(res->get_header_value("X-NPC-Amount").c_str());
             s_responseReady.store(true);
         } else if (res) {
             Log("Backend returned HTTP %d", res->status);
@@ -313,6 +381,10 @@ void AINpcDialogue::StopAndSend()
     if (s_micBuffer.size() > kMaxRecordSamples)
         s_micBuffer.resize(kMaxRecordSamples);
 
+    // A quick tap of T is not an attempt to talk.
+    if (s_micBuffer.size() < kMinRecordSamples)
+        return;
+
     int peak = 0;
     for (int16_t sample : s_micBuffer) {
         int level = sample < 0 ? -(int)sample : sample;
@@ -321,11 +393,6 @@ void AINpcDialogue::StopAndSend()
     Log("Recorded %.1fs, peak level %d", s_micBuffer.size() / (float)kMicSampleRate, peak);
     if (peak < kSilencePeak)
         Log("Recording is silent, check that the microphone is not muted");
-
-    if (s_micBuffer.size() < kMinRecordSamples) {
-        Log("Recording too short, ignored");
-        return;
-    }
 
     SendToBackend(BuildWavFile(s_micBuffer.data(), s_micBuffer.size(), kMicSampleRate, 1));
 }
@@ -370,6 +437,8 @@ static void PlayResponse()
         return;
     }
     s_isPlaying = true;
+    s_pendingAction = s_responseAction;
+    s_pendingAmount = s_responseAmount;
 }
 
 void AINpcDialogue::Update()
@@ -401,4 +470,13 @@ void AINpcDialogue::Update()
 bool AINpcDialogue::IsPlaying()
 {
     return s_isPlaying || s_httpBusy.load();
+}
+
+NpcAction AINpcDialogue::TakeAction(int& amount)
+{
+    NpcAction action = s_pendingAction;
+    amount = s_pendingAmount;
+    s_pendingAction = NpcAction::None;
+    s_pendingAmount = 0;
+    return action;
 }

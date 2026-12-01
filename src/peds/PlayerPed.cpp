@@ -25,6 +25,10 @@
 #include "VarConsole.h"
 #include "SaveBuf.h"
 #include "ModelInfo.h"
+#include "Clock.h"
+#include "Weather.h"
+#include "Hud.h"
+#include "Text.h"
 #include "../extras/AINpcDialogue.h"
 
 #define PAD_MOVE_TO_GAME_WORLD_MOVE 60.0f
@@ -1733,6 +1737,13 @@ CPlayerPed::ProcessControl(void)
 				                            mi ? mi->GetModelName() : nil,
 				                            (int)nearest->m_nPedType,
 				                            (uintptr_t)nearest);
+				AINpcDialogue::SetWorldState(CClock::GetHours(), CClock::GetMinutes(),
+				                             CWeather::OldWeatherType, m_pWanted->GetWantedLevel());
+				CBaseModelInfo *vehicleInfo = InVehicle() ? CModelInfo::GetModelInfo(m_pMyVehicle->GetModelIndex()) : nil;
+				AINpcDialogue::SetPlayerState(GetWeapon()->m_eWeaponType,
+				                              vehicleInfo ? vehicleInfo->GetModelName() : nil,
+				                              (int)m_fHealth, (int)m_fArmour,
+				                              CHud::m_pZoneName ? UnicodeToAscii(CHud::m_pZoneName) : nil);
 				AINpcDialogue::StartRecording();
 			}
 		}
@@ -1741,6 +1752,52 @@ CPlayerPed::ProcessControl(void)
 		}
 
 		wasTPressed = isTPressed;
+
+		// Carry out what the NPC decided, as soon as its reply starts playing.
+		int amount = 0;
+		switch (AINpcDialogue::TakeAction(amount)) {
+		case NpcAction::ReportCrime:
+			SetWantedLevelNoDrop(m_pWanted->GetWantedLevel() + 1);
+			if (pFrozenNpc) {
+				pFrozenNpc->ClearObjective();
+				pFrozenNpc = nil;
+			}
+			break;
+		case NpcAction::Flee:
+			if (pFrozenNpc) {
+				// Same reaction as when the player attacks a ped.
+				pFrozenNpc->ClearObjective();
+				pFrozenNpc->SetObjective(OBJECTIVE_FLEE_CHAR_ON_FOOT_TILL_SAFE, this);
+				pFrozenNpc->SetMoveState(PEDMOVE_RUN);
+				pFrozenNpc = nil;
+			}
+			break;
+		case NpcAction::GiveMoney:
+			if (CPlayerInfo *info = GetPlayerInfoForThisPlayerPed())
+				info->m_nMoney += amount;
+			break;
+		case NpcAction::Follow:
+			if (pFrozenNpc) {
+				// Followers stay with their leader and attack whatever the leader fights.
+				pFrozenNpc->ClearObjective();
+				pFrozenNpc->m_objectiveTimer = 0;
+				if (pFrozenNpc->GetWeapon()->m_eWeaponType == WEAPONTYPE_UNARMED) {
+					pFrozenNpc->GiveWeapon(WEAPONTYPE_COLT45, 200);
+					pFrozenNpc->SetCurrentWeapon(WEAPONTYPE_COLT45);
+				}
+				pFrozenNpc->SetLeader(this);
+				pFrozenNpc = nil;
+			}
+			break;
+		case NpcAction::Dismiss:
+			if (pFrozenNpc) {
+				pFrozenNpc->ClearLeader();
+				pFrozenNpc = nil;
+			}
+			break;
+		default:
+			break;
+		}
 
 		// Keep the NPC still and facing the player for the whole conversation.
 		if (pFrozenNpc) {
