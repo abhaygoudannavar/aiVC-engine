@@ -4,13 +4,32 @@
 
 # aiVC Engine
 
-**Created by Abhay Goudannavar and Suhaan Raqeeb Kavas**
+**Created by Abhay Goudannavar and Suhaan Raqeeb Khavas**
 
 ## About the Project
 
 `aiVC-engine` is a modified, reverse-engineered GTA Vice City engine (based on reVC) that lets you talk to NPCs with your own voice.
 
 Walk up to any pedestrian, hold `T` and speak. The NPC stops, turns to face you and answers out loud, in character. A cop knows he is a cop, a Haitian gang member talks like one, a lifeguard talks about the beach, and every character has their own voice.
+
+## How to play
+
+The AI runs on our server, so there's nothing else to install. You only need your own copy of
+**GTA Vice City for PC** (from Steam or a disc): Rockstar's game files are not included.
+
+1. **Get a free key** on the [Living Pixels website](https://display-nine-orcin.vercel.app/#play) ("Get my free key").
+   It looks like `lp_x8Kq...`. Keep it: it's shown only once.
+2. **Download aiVC** for [Windows](https://65-20-76-10.sslip.io/downloads/aiVC-Windows.zip) (8 MB) or [Linux](https://65-20-76-10.sslip.io/downloads/aiVC-linux.zip) (19 MB).
+3. **Make a copy of your GTA Vice City folder** and unzip aiVC into the copy. Say *Yes* to replacing files.
+4. **Double-click `Play aiVC`.** Paste your key when it asks; it remembers it.
+   (On Linux, paste the key after `api_key =` in `ai_config.txt`, then run `./reVC`.)
+5. **Talk to anyone.** Walk up to someone, **hold `T`**, say something and let go. They answer
+   out loud, with subtitles, and can act on what you say: give you money, join your crew or call the cops.
+
+**Something wrong?** The game writes `aivc_log.txt` in its folder. `Recording is silent` means
+Windows is blocking the microphone (Settings > Privacy > Microphone). `refused the API key` means
+the key is wrong: run `Change API key`. One key gives 200 AI replies a day and works in
+[AI Minecraft](https://github.com/abhaygoudannavar/AI-Minecraft) too.
 
 ## Screenshots
 
@@ -83,9 +102,13 @@ Walk up to any pedestrian, hold `T` and speak. The NPC stops, turns to face you 
 7. Gave NPCs eyes and a clock: the engine reports the time, weather, district and the player's weapon, vehicle and health, and NPCs react to them.
 8. Fixed issues found while testing: long recordings being cut off, Whisper inventing words from silence, line breaks breaking HTTP headers, crackling NPC audio on WSL, and wrong answers to factual questions.
 
-## Setup
+## Build it yourself (developers)
 
-You need a legitimate copy of GTA Vice City for the game assets (models, textures, audio). This repository only contains the engine source code and the AI backend.
+Only needed if you want to change the code or run the AI on your own machine: players can use the
+[downloads above](#how-to-play). You need a legitimate copy of GTA Vice City for the game assets (models, textures, audio). This repository only contains the engine source code and the AI backend.
+
+Windows builds come from GitHub Actions: **Actions > Build aiVC for Windows > Run workflow**
+(the build is kept for one day). The steps below build and run it on Linux or WSL.
 
 ### Requirements
 
@@ -153,7 +176,7 @@ In game, walk up to an NPC, **hold `T`**, speak, and **release `T`**. The backen
 ## Troubleshooting
 
 - **The NPC always replies as if you said nothing** – The game terminal shows `Recording is silent`. Make sure the microphone is not muted in Windows sound settings (Recording devices) and that desktop apps are allowed to use the microphone, then run `wsl --shutdown` and reopen WSL.
-- **`Could not reach the backend`** – The backend is not running on port 8000.
+- **`Could not reach the backend`** – With your own backend: it is not running on port 8000. With Living Pixels AI: check your internet connection and the `server` line in `ai_config.txt`.
 - **Choppy NPC voice with Bluetooth earphones** – Windows switches Bluetooth headsets to low-quality hands-free mode while their microphone is in use. Use the laptop microphone or wired earphones.
 
 ## Contributing
