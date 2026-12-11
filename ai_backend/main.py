@@ -19,10 +19,11 @@ import os
 import random
 import re
 import tempfile
+import unicodedata
 import wave
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, Header, UploadFile
 from fastapi.responses import Response
 
 logging.basicConfig(level=logging.INFO)
@@ -85,6 +86,8 @@ RULES (follow these strictly):
   But DON'T announce your job or backstory unprompted. Only talk about it when the stranger
   asks about you, your work, or something your role makes you the right person to answer
   (e.g. a cop asked about crime, a medic asked about an injury). Otherwise just react naturally.
+- If the stranger asks what you are or what you do, tell the truth. A uniformed cop, medic or
+  firefighter is obviously what they are: NEVER deny your job (only an undercover detective may).
 - If asked the time or about the weather, answer using the time and weather above.
 - React to what you can see about the stranger the way your character would. A weapon in their
   hand is impossible to ignore: unless you're a gangster or a cop, it scares you and you say so.
@@ -102,6 +105,10 @@ RULES (follow these strictly):
   the World Wars, sports such as football, the FIFA World Cup or cricket, politics anywhere in
   the world including India, science, geography or current world affairs, even after 1986),
   answer it correctly and specifically in your own voice, in up to 4 sentences. Never invent facts.
+  If the stranger gets a fact wrong (an event, a year or a result that didn't happen), don't
+  play along: correct them with the real fact.
+- Your action MUST match your words: if you say you'll come along, the action is "follow"; if you
+  hand over money, it is "give_money"; if you refuse, it is not.
 - You DON'T know you're in a game. This is your real life.
 - NEVER use asterisks, stage directions, emojis, or describe actions. Just talk naturally.
 - Do NOT think out loud, reason step by step, or add disclaimers. Just respond in character.
@@ -111,8 +118,10 @@ RULES (follow these strictly):
 Respond ONLY with a JSON object: {{"reply": "<what you say>", "action": "<one of the actions above>"}}{money_decision}"""
 
 FACT_PROMPT = """Today's real date is {today}.
-If the message below asks a factual general-knowledge question (history, sports, politics,
-science, geography, world affairs...), answer it correctly in one or two short sentences.
+If the message below asks about, or mentions, a real-world fact (history, sports, politics,
+science, geography, world affairs...), even as a short follow-up like "the 1998 one", answer it
+correctly in one or two short sentences. If it contains a wrong premise (an event, year or result
+that didn't happen), say so and give the correct fact (e.g. the nearest real event).
 Words like "last", "latest", "current" or "now" refer to today's real date, not the past.
 If your knowledge might be out of date, give the most recent fact you know and its year.
 If the message is NOT such a question (small talk, the time or weather, requests, threats,
@@ -346,8 +355,19 @@ def make_role_character(role: str, gender: str) -> dict:
     }
 
 
-# Character assigned to each ped, so the same NPC keeps its name and voice.
-_npc_assignments: dict[str, dict] = {}
+# Character assigned to each ped, so the same NPC keeps its name and voice. Kept per tenant (one
+# per Living Pixels API key when running behind the cloud gateway; "" when running locally), so
+# players sharing one backend never see each other's characters.
+_npc_by_tenant: dict[str, dict[str, dict]] = {}
+MAX_TENANTS = 5000
+
+
+def _assignments(tenant: str) -> dict[str, dict]:
+    if tenant not in _npc_by_tenant:
+        if len(_npc_by_tenant) >= MAX_TENANTS:
+            _npc_by_tenant.pop(next(iter(_npc_by_tenant)))   # forget the oldest tenant
+        _npc_by_tenant[tenant] = {}
+    return _npc_by_tenant[tenant]
 
 
 def guess_gender(npc_gender: str, npc_model: str) -> str:
@@ -368,8 +388,9 @@ def guess_age(npc_model: str) -> str | None:
 
 
 def pick_personality(npc_id: str, npc_gender: str, npc_model: str,
-                     npc_type: str = "unknown") -> dict:
+                     npc_type: str = "unknown", tenant: str = "") -> dict:
     """Pick (and remember) a character matching the ped's role/gender/age."""
+    _npc_assignments = _assignments(tenant)
     # Ped slots are reused by the game, so key on pointer and model together.
     key = f"{npc_id}:{(npc_model or '').upper()}" if npc_id and npc_id != "0" else ""
     if key and key in _npc_assignments:
@@ -508,10 +529,15 @@ async def health():
     }
 
 
-def header_safe(value: str) -> str:
-    """Header values must be single-line ASCII."""
+_ASCII_FIXES = str.maketrans({"\u2014": " - ", "\u2013": "-", "\u2018": "'", "\u2019": "'",
+                              "\u201c": '"', "\u201d": '"', "\u2026": "...", "\u00a0": " "})
+
+
+def header_safe(value: str, limit: int = 100) -> str:
+    """Header values must be single-line ASCII (accents and smart quotes become plain letters)."""
+    value = unicodedata.normalize("NFKD", value.translate(_ASCII_FIXES))
     ascii_only = value.encode("ascii", "ignore").decode("ascii")
-    return " ".join(ascii_only.split())[:100]
+    return " ".join(ascii_only.split())[:limit]
 
 
 def is_silent(wav_bytes: bytes) -> bool:
@@ -563,6 +589,7 @@ async def chat(
     player_health: int = Form(100),
     player_armour: int = Form(0),
     player_zone: str = Form(""),
+    x_lp_tenant: str = Header(""),
 ):
     """Take the player's speech (WAV) or text and return the NPC's reply as WAV."""
     if audio and audio.filename:
@@ -580,7 +607,8 @@ async def chat(
     player_text = player_text or "Hey"
     log.info(f"Player: {player_text}")
 
-    npc = pick_personality(npc_id, npc_gender, npc_model, npc_type)
+    tenant = re.sub(r"[^A-Za-z0-9_-]", "", x_lp_tenant)[:40]
+    npc = pick_personality(npc_id, npc_gender, npc_model, npc_type, tenant)
     log.info(f"NPC {npc_model} ({npc_type}, {npc_gender}) -> {npc['name']} [{npc['role']}], voice {npc['voice']}")
 
     surroundings = describe_surroundings(player_weapon, player_vehicle, player_health,
@@ -608,7 +636,7 @@ async def chat(
         media_type="audio/wav",
         headers={
             "X-Player-Text": header_safe(player_text),
-            "X-NPC-Response": header_safe(reply),
+            "X-NPC-Response": header_safe(reply, 600),  # the game shows it as a subtitle
             "X-NPC-Action": action,
             "X-NPC-Amount": str(amount),
         },
@@ -691,6 +719,19 @@ def failed_generation(error: Exception) -> str:
     return ""
 
 
+RECRUIT_WORDS = re.compile(r"\b(come with me|come along|back me up|follow me|join (me|my crew|us)|"
+                           r"help me|i need (some )?help|roll with me|ride with me|got my back)\b", re.I)
+AGREE_WORDS = re.compile(r"\b(i'?m in|count me in|let'?s (go|do (it|this))|right behind you|lead the way|"
+                         r"i got your back|i'?ve got your back|sure thing|hell yeah|you got it|i'?ll come)\b", re.I)
+REFUSE_WORDS = re.compile(r"\b(no|nah|nope|not|can'?t|won'?t|never|forget it|get lost)\b", re.I)
+
+
+def agreed_to_follow(player_text: str, reply: str) -> bool:
+    """The player asked the NPC to come along and the NPC's words clearly say yes."""
+    return bool(RECRUIT_WORDS.search(player_text) and AGREE_WORDS.search(reply)
+                and not REFUSE_WORDS.search(reply))
+
+
 MONEY_WORDS = re.compile(r"\b(money|cash|dollars?|bucks?|change|spare|lend|loan|borrow)\b|\$", re.I)
 NUMBER_WORDS = {"five": 5, "ten": 10, "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50}
 
@@ -714,6 +755,8 @@ def validate_action(action: str, npc: dict, player_text: str = "", reply: str = 
     if action == "flee":
         npc["following"] = False
         return "flee", 0
+    if action == "none" and not npc.get("following") and agreed_to_follow(player_text, reply):
+        action = "follow"   # the NPC said yes but the model forgot the action
     if action == "follow" and not npc.get("following"):
         npc["following"] = True
         return "follow", 0

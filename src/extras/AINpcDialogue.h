@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 // Something the NPC decided to do as part of its reply.
 enum class NpcAction
@@ -49,4 +50,7 @@ public:
     // Returns the NPC's action once its reply starts playing, then resets to None.
     // amount is the cash given for GiveMoney.
     static NpcAction TakeAction(int& amount);
+
+    // The NPC's words, once, when its reply starts playing: for a subtitle shown for durationMs.
+    static bool TakeSubtitle(std::string& text, int& durationMs);
 };

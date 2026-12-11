@@ -29,6 +29,8 @@
 #include "Weather.h"
 #include "Hud.h"
 #include "Text.h"
+#include "Font.h"
+#include "Messages.h"
 #include "../extras/AINpcDialogue.h"
 
 #define PAD_MOVE_TO_GAME_WORLD_MOVE 60.0f
@@ -1797,6 +1799,15 @@ CPlayerPed::ProcessControl(void)
 			break;
 		default:
 			break;
+		}
+
+		// Subtitle: what the NPC says, at the bottom of the screen while it speaks.
+		std::string aiSubtitle;
+		int aiSubtitleMs = 0;
+		if (AINpcDialogue::TakeSubtitle(aiSubtitle, aiSubtitleMs)) {
+			static wchar s_aiSubtitle[256];   // the message system keeps a pointer to it
+			AsciiToUnicode(aiSubtitle.c_str(), s_aiSubtitle);
+			CMessages::AddMessageJumpQ(s_aiSubtitle, aiSubtitleMs, 0);
 		}
 
 		// Keep the NPC still and facing the player for the whole conversation.

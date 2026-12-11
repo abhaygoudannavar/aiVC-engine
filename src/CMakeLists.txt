@@ -32,6 +32,14 @@ target_link_libraries(${EXECUTABLE} PRIVATE
     Threads::Threads
 )
 
+# HTTPS for the AI NPC backend (needed for the hosted Living Pixels Cloud backend).
+# Without OpenSSL the game still talks to a local backend over plain HTTP.
+find_package(OpenSSL)
+if(OPENSSL_FOUND)
+    target_compile_definitions(${EXECUTABLE} PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+    target_link_libraries(${EXECUTABLE} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
 if(ANDROID)
     target_link_libraries(${EXECUTABLE} PRIVATE
             log

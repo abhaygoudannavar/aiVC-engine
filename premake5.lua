@@ -113,8 +113,10 @@ local function resolveMacosxDependencyDylibs(homebrewPrefix)
 end
 
 local macosxDependencyDylibs = resolveMacosxDependencyDylibs(macosxHomebrewPrefix)
-local macosxArm64HomebrewPrefix = os.hostarch() == "ARM64" and macosxHomebrewPrefix or "/opt/homebrew"
-local macosxAmd64HomebrewPrefix = os.hostarch() == "ARM64" and "/usr/local" or macosxHomebrewPrefix
+-- os.hostarch only exists in newer premake builds; older ones (like the bundled premake5.exe) work without it
+local function hostArch() return os.hostarch and os.hostarch() or "" end
+local macosxArm64HomebrewPrefix = hostArch() == "ARM64" and macosxHomebrewPrefix or "/opt/homebrew"
+local macosxAmd64HomebrewPrefix = hostArch() == "ARM64" and "/usr/local" or macosxHomebrewPrefix
 local macosxArm64DependencyDylibs = resolveMacosxDependencyDylibs(macosxArm64HomebrewPrefix)
 local macosxAmd64DependencyDylibs = resolveMacosxDependencyDylibs(macosxAmd64HomebrewPrefix)
 
@@ -592,6 +594,17 @@ project "reVC"
 		libdirs { "vendor/mpg123/lib/Win64" }
 		libdirs { "vendor/libsndfile/lib/Win64" }
 		libdirs { "vendor/openal-soft/libs/Win64" }
+
+	-- HTTPS for the AI NPC backend (the hosted Living Pixels AI server). Point OPENSSL_DIR at an
+	-- OpenSSL for the same architecture before running premake, e.g. vcpkg's
+	-- installed\x64-windows. Without it the game can only reach a backend over plain HTTP.
+	filter "platforms:win*"
+		if os.getenv("OPENSSL_DIR") then
+			defines { "CPPHTTPLIB_OPENSSL_SUPPORT" }
+			includedirs { os.getenv("OPENSSL_DIR") .. "/include" }
+			libdirs { os.getenv("OPENSSL_DIR") .. "/lib" }
+			links { "libssl", "libcrypto" }
+		end
 
 	filter "platforms:linux*oal"
 		links { "openal", "mpg123", "pthread" }

@@ -1,6 +1,7 @@
 #include "AINpcDialogue.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstdio>
@@ -16,7 +17,112 @@
 #define CPPHTTPLIB_IMPLEMENTATION
 #include "../../vendor/httplib/httplib.h"
 
-static const char*  kBackendUrl       = "http://127.0.0.1:8000";
+#ifdef _WIN32
+// On Windows the request goes through WinHTTP, Windows' own HTTPS stack (system certificates,
+// system proxy). cpp-httplib's OpenSSL reader gave up after ~0.5 s on Windows ("Failed to read
+// connection") while the backend needs a second or two to think and speak.
+#include <winhttp.h>
+#pragma comment(lib, "winhttp.lib")
+
+struct WinHttpReply {
+    int         status = 0;
+    std::string body, action, amount, text, error;
+};
+
+static std::wstring Widen(const std::string& s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+static std::string QueryHeaderAscii(HINTERNET req, const wchar_t* name) {
+    DWORD size = 0;
+    WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM, name, WINHTTP_NO_OUTPUT_BUFFER, &size, WINHTTP_NO_HEADER_INDEX);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0) return "";
+    std::wstring v(size / sizeof(wchar_t), L'\0');
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM, name, &v[0], &size, WINHTTP_NO_HEADER_INDEX)) return "";
+    v.resize(size / sizeof(wchar_t));
+    std::string out;
+    for (wchar_t c : v) out += (c < 128) ? (char)c : '?';
+    return out;
+}
+
+static WinHttpReply WinHttpPost(const std::string& url, const std::string& apiKey,
+                                const std::string& contentType, const std::string& body) {
+    WinHttpReply r;
+    std::wstring wurl = Widen(url);
+    wchar_t host[256] = {}, path[2048] = {};
+    URL_COMPONENTS uc = {};
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = host; uc.dwHostNameLength = 256;
+    uc.lpszUrlPath  = path; uc.dwUrlPathLength  = 2048;
+    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) { r.error = "bad backend URL"; return r; }
+
+    HINTERNET ses = WinHttpOpen(L"aiVC/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET con = ses ? WinHttpConnect(ses, host, uc.nPort, 0) : nullptr;
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"POST", path, nullptr, WINHTTP_NO_REFERER,
+                                             WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                             uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0)
+                        : nullptr;
+    if (req) {
+        // resolve, connect, send, receive (ms): the backend may take a while on a slow turn
+        WinHttpSetTimeouts(req, 10000, 10000, 30000, 60000);
+        std::wstring headers = L"Content-Type: " + Widen(contentType) + L"\r\n";
+        if (!apiKey.empty()) headers += L"X-API-Key: " + Widen(apiKey) + L"\r\n";
+        if (WinHttpSendRequest(req, headers.c_str(), (DWORD)-1L, (LPVOID)body.data(), (DWORD)body.size(),
+                               (DWORD)body.size(), 0) &&
+            WinHttpReceiveResponse(req, nullptr)) {
+            DWORD status = 0, size = sizeof(status);
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
+            r.status = (int)status;
+            r.action = QueryHeaderAscii(req, L"X-NPC-Action");
+            r.amount = QueryHeaderAscii(req, L"X-NPC-Amount");
+            r.text   = QueryHeaderAscii(req, L"X-NPC-Response");
+            for (;;) {
+                DWORD avail = 0, got = 0;
+                if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
+                size_t at = r.body.size();
+                r.body.resize(at + avail);
+                if (!WinHttpReadData(req, &r.body[at], avail, &got)) { r.body.resize(at); break; }
+                r.body.resize(at + got);
+            }
+        }
+    }
+    if (r.status == 0) r.error = "WinHTTP error " + std::to_string(GetLastError());
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    if (ses) WinHttpCloseHandle(ses);
+    return r;
+}
+
+static std::string BuildMultipart(const httplib::UploadFormDataItems& items, const std::string& boundary) {
+    std::string out;
+    for (const auto& it : items) {
+        out += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + it.name + "\"";
+        if (!it.filename.empty()) out += "; filename=\"" + it.filename + "\"";
+        out += "\r\n";
+        if (!it.content_type.empty()) out += "Content-Type: " + it.content_type + "\r\n";
+        out += "\r\n" + it.content + "\r\n";
+    }
+    return out + "--" + boundary + "--\r\n";
+}
+#endif
+
+// AI backend, read from ai_config.txt in the game folder ("server = ...", "api_key = ..."), where
+// players paste their Living Pixels API key. The environment variables AIVC_BACKEND_URL and
+// AIVC_API_KEY override the file; with neither, the game uses a backend on this PC.
+static const char*  kConfigFile        = "ai_config.txt";
+static const char*  kDefaultBackendUrl = "http://127.0.0.1:8000";
+struct BackendConfig {
+    std::string url;       // as configured, without a trailing slash
+    std::string origin;    // scheme://host[:port]
+    std::string basePath;  // path prefix, e.g. "/aivc" (may be empty)
+    std::string apiKey;
+};
+static BackendConfig s_backend;
 static const int    kMicSampleRate    = 16000;
 static const size_t kMaxRecordSamples = kMicSampleRate * 15;
 static const size_t kMinRecordSamples = kMicSampleRate / 2;
@@ -40,6 +146,10 @@ static std::thread          s_httpThread;
 static std::mutex           s_responseMutex;
 static std::vector<uint8_t> s_responseWav;
 static std::atomic<bool>    s_responseReady{false};
+static std::string          s_responseText;      // the NPC's words (X-NPC-Response)
+static std::string          s_subtitleText;
+static int                  s_subtitleMs = 0;
+static bool                 s_subtitleReady = false;
 static std::atomic<bool>    s_httpBusy{false};
 static NpcAction            s_responseAction = NpcAction::None;
 static int                  s_responseAmount = 0;
@@ -179,8 +289,68 @@ static void DrainCapture()
 // Lifecycle
 // -----------------------------------------------------------------------------
 
+static std::string Trim(const std::string& s)
+{
+    size_t b = s.find_first_not_of(" \t\r\n");
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return b == std::string::npos ? "" : s.substr(b, e - b + 1);
+}
+
+// Reads "key = value" lines; '#' starts a comment line.
+static void ReadConfigFile(std::string& server, std::string& apiKey)
+{
+    FILE* f = fopen(kConfigFile, "r");
+    if (!f)
+        return;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        std::string text = Trim(line);
+        size_t eq = text.find('=');
+        if (text.empty() || text[0] == '#' || eq == std::string::npos)
+            continue;
+        std::string name = Trim(text.substr(0, eq));
+        std::string value = Trim(text.substr(eq + 1));
+        if (name == "server")
+            server = value;
+        else if (name == "api_key")
+            apiKey = value;
+    }
+    fclose(f);
+}
+
+static void LoadBackendConfig()
+{
+    std::string fileServer, fileKey;
+    ReadConfigFile(fileServer, fileKey);
+
+    const char* env = getenv("AIVC_BACKEND_URL");
+    std::string url = (env && *env) ? env : !fileServer.empty() ? fileServer : kDefaultBackendUrl;
+    while (!url.empty() && url.back() == '/')
+        url.pop_back();
+
+    size_t scheme = url.find("://");
+    size_t pathStart = url.find('/', scheme == std::string::npos ? 0 : scheme + 3);
+    s_backend.url = url;
+    s_backend.origin = pathStart == std::string::npos ? url : url.substr(0, pathStart);
+    s_backend.basePath = pathStart == std::string::npos ? "" : url.substr(pathStart);
+
+    const char* key = getenv("AIVC_API_KEY");
+    s_backend.apiKey = (key && *key) ? key : fileKey;
+
+    Log("AI backend: %s%s", s_backend.url.c_str(), s_backend.apiKey.empty() ? "" : " (with API key)");
+    if (s_backend.apiKey.empty() && s_backend.origin.find("127.0.0.1") == std::string::npos
+        && s_backend.origin.find("localhost") == std::string::npos)
+        Log("No API key: paste your Living Pixels API key into %s in the game folder", kConfigFile);
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+    if (s_backend.origin.rfind("https://", 0) == 0)
+        Log("This build has no HTTPS support, so %s cannot be reached. Rebuild with OpenSSL.", s_backend.url.c_str());
+#endif
+}
+
 void AINpcDialogue::Init()
 {
+    LoadBackendConfig();
+
 #ifndef _WIN32
     // The default ~60 ms PulseAudio buffer underruns on WSLg's audio bridge and the
     // NPC voice crackles. Only devices opened after this point are affected, so the
@@ -332,11 +502,7 @@ static void SendToBackend(std::vector<uint8_t> wav)
                                 weather = s_weather, wanted = s_wantedLevel,
                                 weapon = s_playerWeapon, vehicle = s_playerVehicle,
                                 health = s_playerHealth, armour = s_playerArmour,
-                                zone = s_playerZone]() {
-        httplib::Client client(kBackendUrl);
-        client.set_connection_timeout(5);
-        client.set_read_timeout(30);
-
+                                zone = s_playerZone, backend = s_backend]() {
         httplib::UploadFormDataItems form = {
             { "audio", std::string(wav.begin(), wav.end()), "recording.wav", "audio/wav" },
             { "npc_gender", gender, "", "" },
@@ -353,17 +519,53 @@ static void SendToBackend(std::vector<uint8_t> wav)
             { "player_zone",    zone,    "", "" },
         };
 
-        auto res = client.Post("/chat", form);
-        if (res && res->status == 200) {
-            std::lock_guard<std::mutex> lock(s_responseMutex);
-            s_responseWav.assign(res->body.begin(), res->body.end());
-            s_responseAction = ParseAction(res->get_header_value("X-NPC-Action"));
-            s_responseAmount = atoi(res->get_header_value("X-NPC-Amount").c_str());
-            s_responseReady.store(true);
-        } else if (res) {
-            Log("Backend returned HTTP %d", res->status);
+        auto started = std::chrono::steady_clock::now();
+        int status = 0;
+        std::string body, actionHeader, amountHeader, responseText, error;
+#ifdef _WIN32
+        std::string boundary = "----aiVCBoundary" + std::to_string(GetTickCount64());
+        WinHttpReply reply = WinHttpPost(backend.url + "/chat", backend.apiKey,
+                                         "multipart/form-data; boundary=" + boundary,
+                                         BuildMultipart(form, boundary));
+        status = reply.status; body = std::move(reply.body);
+        actionHeader = reply.action; amountHeader = reply.amount; error = reply.error;
+        responseText = reply.text;
+#else
+        httplib::Client client(backend.origin);
+        client.set_connection_timeout(5);
+        client.set_read_timeout(30);
+        if (!backend.apiKey.empty())
+            client.set_default_headers({ { "X-API-Key", backend.apiKey } });
+        auto res = client.Post(backend.basePath + "/chat", form);
+        if (res) {
+            status = res->status; body = res->body;
+            actionHeader = res->get_header_value("X-NPC-Action");
+            amountHeader = res->get_header_value("X-NPC-Amount");
+            responseText = res->get_header_value("X-NPC-Response");
         } else {
-            Log("Could not reach the backend at %s, is it running?", kBackendUrl);
+            error = httplib::to_string(res.error());
+        }
+#endif
+        long long waitedMs = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        if (status)
+            Log("Backend answered HTTP %d after %lld ms", status, waitedMs);
+        if (status == 200) {
+            std::lock_guard<std::mutex> lock(s_responseMutex);
+            s_responseWav.assign(body.begin(), body.end());
+            s_responseAction = ParseAction(actionHeader);
+            s_responseAmount = atoi(amountHeader.c_str());
+            s_responseText = responseText;
+            s_responseReady.store(true);
+        } else if (status == 401) {
+            Log("The AI backend refused the API key, check api_key in %s", kConfigFile);
+        } else if (status == 429) {
+            Log("API key limit reached, try again later");
+        } else if (status) {
+            Log("Backend returned HTTP %d", status);
+        } else {
+            Log("Could not reach the backend at %s after %lld ms: %s", backend.url.c_str(), waitedMs,
+                error.c_str());
         }
         s_httpBusy.store(false);
     });
@@ -437,6 +639,12 @@ static void PlayResponse()
         return;
     }
     s_isPlaying = true;
+    if (!s_responseText.empty()) {
+        int bytesPerSecond = info.sampleRate * info.channels * (info.bitsPerSample / 8);
+        s_subtitleMs = bytesPerSecond > 0 ? (int)((long long)info.pcmSize * 1000 / bytesPerSecond) + 800 : 5000;
+        s_subtitleText = s_responseText;
+        s_subtitleReady = true;
+    }
     s_pendingAction = s_responseAction;
     s_pendingAmount = s_responseAmount;
 }
@@ -470,6 +678,25 @@ void AINpcDialogue::Update()
 bool AINpcDialogue::IsPlaying()
 {
     return s_isPlaying || s_httpBusy.load();
+}
+
+bool AINpcDialogue::TakeSubtitle(std::string& text, int& durationMs)
+{
+    if (!s_subtitleReady)
+        return false;
+    s_subtitleReady = false;
+    // The game's message box holds 255 characters and treats '~' as a formatting code.
+    std::string clean;
+    for (char c : s_subtitleText)
+        if (c >= 32 && c < 127 && c != '~')
+            clean += c;
+    if (clean.size() > 240) {
+        size_t cut = clean.rfind(' ', 236);
+        clean = clean.substr(0, cut == std::string::npos ? 236 : cut) + "...";
+    }
+    text = clean;
+    durationMs = s_subtitleMs;
+    return !text.empty();
 }
 
 NpcAction AINpcDialogue::TakeAction(int& amount)

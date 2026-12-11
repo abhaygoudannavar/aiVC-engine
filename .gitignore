@@ -372,3 +372,4 @@ ai_backend/.env.local
 ai_backend/__pycache__/
 *.wav
 *.mp3
+dist/

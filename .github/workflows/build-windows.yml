@@ -1,0 +1,68 @@
+name: Build aiVC for Windows
+# Runs only when started by hand (Actions > Build aiVC for Windows > Run workflow). The build is
+# kept for one day: download it, add the launcher (tools/package_aivc.sh) and share it privately.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Restore OpenSSL from cache
+        id: ssl
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-openssl-x64-windows-v1
+
+      - name: OpenSSL (HTTPS to the Living Pixels AI server)
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:x64-windows
+          "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" | Out-File -Append $env:GITHUB_ENV
+
+      - name: Save OpenSSL to cache
+        if: steps.ssl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-openssl-x64-windows-v1
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Generate Visual Studio project
+        shell: pwsh
+        run: |
+          # premake 5.0.0-beta2: new enough for externalincludedirs, old enough to still have flags
+          Invoke-WebRequest https://github.com/premake/premake-core/releases/download/v5.0.0-beta2/premake-5.0.0-beta2-windows.zip -OutFile premake.zip
+          Expand-Archive premake.zip -DestinationPath premake-b2
+          .\premake-b2\premake5.exe vs2022 --with-librw
+
+      - name: Build
+        shell: cmd
+        run: msbuild -m build\reVC.sln /property:Configuration=Release /property:Platform=win-amd64-librw_d3d9-oal
+
+      - name: Collect the game
+        shell: pwsh
+        run: |
+          $out = "aiVC"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "bin\win-amd64-librw_d3d9-oal\Release\reVC.exe" $out
+          Get-ChildItem vendor -Recurse -Filter *.dll | Where-Object { $_.FullName -match '\\(dist|bin)\\Win64\\' } | Copy-Item -Destination $out
+          Copy-Item "$env:OPENSSL_DIR\bin\libssl-3-x64.dll","$env:OPENSSL_DIR\bin\libcrypto-3-x64.dll" $out
+          # OpenSSL needs the Visual C++ runtime; ship it next to the game (app-local) for PCs without it
+          Copy-Item "$env:WINDIR\System32\vcruntime140.dll" $out
+          Get-ChildItem $out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aiVC-windows-exe
+          path: aiVC
+          retention-days: 1
